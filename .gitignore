@@ -18,3 +18,11 @@ game/
 # local extracted SDL dev package
 sdl2dev/
 debs/
+
+# winmm_proxy build artifacts
+tools/winmm_proxy/*.o
+tools/winmm_proxy/winmm.dll
+tools/winmm_proxy/mci_harness.exe
+tools/winmm_proxy/test_router
+tools/winmm_proxy/build_nocrt.err
+tools/winmm_proxy/winmm_proxy.lib

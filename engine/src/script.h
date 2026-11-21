@@ -1,12 +1,18 @@
-// fgos-engine: FGOS script interpreter.
+// fgos-engine: FGOS script interpreter (FGOS + Cross Channel dialects).
 //
-// Mirrors the original Fgos.exe behaviour:
+// FGOS dialect (Sadistic Medicine, 1998) — mirrors Fgos.exe:
 //  - lines starting with '/' are comments, ':' defines a label
 //  - a line whose first byte is a CP932 lead byte (or '&') is narrative text
 //  - otherwise the first word is matched against the 25-token command table
-//    (prefix match at position 0, case per original: uppercase)
-//  - unknown commands are silently skipped (this is what the original does —
-//    TTL/RL/CO/WPS/FLOG in the shipped scripts are dead commands)
+//  - unknown commands are silently skipped (TTL/RL/CO/... are dead commands)
+//
+// CC dialect (Cross Channel, 2003 — engine descends from FGOS, FORMATS.md
+// §10) — mirrors the cc.exe dispatch at 0x417a60:
+//  - ':' label, '$var' assignment; unknown first word => narrative TEXT
+//    (the engine's own fallback: handler slot 59 == TEXT handler 0x415490)
+//  - commands per the handler map recovered from the interpreter
+//    constructor (0x417d40); semantics in FORMATS.md §10.2
+//  - numeric variables ($B = choice result, same convention as FGOS CS)
 #pragma once
 #include "psf.h"
 #include "cp932.h"
@@ -22,6 +28,12 @@ enum class StepResult {
     Continue,   // more to do immediately
     WaitClick,  // text shown, waiting for user click
     Ended,      // END reached / script chain finished
+};
+
+enum class Dialect {
+    Auto,   // sniff: .dsf in the script dir => CC, else FGOS
+    FGOS,   // Sadistic Medicine
+    CC,     // Cross Channel
 };
 
 struct Host {
@@ -43,29 +55,55 @@ struct Host {
     // interaction: return a 1-based selection; implementation may block on UI
     virtual int show_menu(const std::u32string& title, int type) = 0;   // WM
     virtual int show_choice(const std::u32string& q,
-                            const std::vector<std::u32string>& opts) = 0; // CS -> $B
+                            const std::vector<std::u32string>& opts) = 0; // CS / CSQ -> $B
     virtual void log(const std::string& msg) = 0;
+
+    // ---- Cross Channel extras (default no-ops; the FGOS host ignores them) ----
+    // WVP slot file f1 f2 f3: slot 0=voice 1=BGM 2/3=SE (voice.pd/bgm.pd/se.pd,
+    // '.ogg' appended when the name has no extension)
+    virtual void audio_play(int slot, const std::string& file, int f1, int f2, int f3) {}
+    virtual void audio_stop_slot(int slot) {}              // WVS slot
+    virtual void system_se(int n, int mode) {}             // SEF n mode (mode<=2)
+    virtual void movie_play(const std::string& name, int flag) {}  // MVP name flag
+    virtual void movie_stop() {}                           // MVS
+    virtual void load_cg_file(int layer, const std::string& name) {} // GL layer file(.png)
+    virtual void layer_op(char cmd, int layer, int flag) {} // GO/GI/GS layer flag
+    virtual void layer_pos(int layer, int x, int y) {}       // GP layer x y
+    virtual void box_clear(int r, int g, int b) {}          // BC r g b
+    virtual void font_color(int r, int g, int b) {}         // FCO r g b
+    virtual void font_size(int px) {}                       // FSZ px
+    virtual void wait_ms(int ms, int flag) {}               // WT ms flag
+    virtual void window_open(int id, const std::string& mode,
+                             int x, int y, int w, int h) {} // WOPEN id MODE x y w h
+    virtual void window_close(int id) {}                    // WCLOSE id
+    // rarely-used / not shipped in scripts: TWS/TWP/TS/TC/TN/AL/SCL/SCM/
+    // CIN/CR/CSI/CSO/CSC/CP/GEF/DST/SYSTEMSET — surfaced for observability
+    virtual void cc_misc(const std::string& cmd, const std::string& args) {}
 };
 
 class Interpreter {
 public:
     Interpreter(Host& host) : host_(host) {}
 
-    // game_dir = directory containing script/, 16Bit|8Bit/, Sound/
-    bool boot(const std::string& game_dir, const std::string& entry_script = "start");
+    // game_dir = directory containing script/ (and for CC: *.def).
+    // entry: "start" resolves to start.psf (FGOS) or start.dsf (CC).
+    bool boot(const std::string& game_dir, const std::string& entry_script = "start",
+              Dialect dialect = Dialect::Auto, Enc enc = Enc::Auto);
 
     StepResult step();   // run until a wait point
 
-    // script file resolution (case-insensitive, .psf appended if needed)
+    // script file resolution (case-insensitive; .psf/.dsf appended if needed)
     bool jump_file(const std::string& name);
 
-    // variables ($X) — keys stored uppercased, values as strings
+    // variables ($X) — keys stored lowercased, values as strings
     std::string var_get(const std::string& name, const std::string& def = "0");
     void var_set(const std::string& name, const std::string& value);
+    int var_get_int(const std::string& name, int def = 0);
 
     // player name (&姓& / &名& substitution)
     std::u32string surname = U"？？？", given_name = U"？？？";
 
+    Dialect dialect() const { return dialect_; }
     const std::string& current_file() const { return cur_.file_name; }
     int pc() const { return pc_; }
 
@@ -77,20 +115,22 @@ private:
     Host& host_;
     DirIndex script_dir_;
     PSF cur_;
+    std::string cur_path_;   // fs path of cur_ (CALL/RET restore)
     int pc_ = 0;
+    Dialect dialect_ = Dialect::FGOS;
+    Enc enc_override_ = Enc::Auto;   // per-file override
     std::map<std::string, int> labels_;    // current file: label -> line index
     std::map<std::string, std::string> vars_;
     std::vector<std::u32string> pending_;  // accumulated text block (raw lines)
     bool pending_centered_ = false;
     bool end_requested_ = false;
     bool seen_tc_ = false;
-    // NVL page state:
-    //  page_wait_  — a WaitClick was returned for a page break; on the next
-    //                step() the window is cleared first
-    //  flush_wait_ — whether the flush sequence in progress ends with a click
-    //                wait (TL/TP) or not (TH)
-    //  tp_clear_   — the break came from TP: after the click (and any
-    //                overflow remainder), continue without another wait
+    // CC CALL stack (engine caps depth at 7: cc.exe 0x415b29 "cmpl $0x7")
+    struct CallFrame { std::string path; int pc; };
+    std::vector<CallFrame> call_stack_;
+    std::map<std::string, int> cc_cmd_hits_;  // first-seen log bookkeeping
+
+    // NVL page state (see script.cpp step() for the flip-flop details)
     bool page_wait_ = false;
     bool flush_wait_ = true;
     bool tp_clear_ = false;
@@ -99,10 +139,21 @@ private:
     bool jump_label(const std::string& name);
     bool flush_text();   // append pending block to the NVL window; true if all fit
     std::u32string substitute_names(const std::u32string& s) const;
-    // parse "IF $X = 1 :label" style condition
+    std::u32string decode_line(const std::string& raw) const {
+        return decode_text(raw, cur_.enc);
+    }
+    // parse "IF $X = 1 :label" style condition (FGOS)
     bool eval_if(const std::string& line, std::string& target_label);
-    void exec_assign(const std::string& line); // "$X = value"
+    void exec_assign(const std::string& line); // "$X = value" (FGOS)
     std::vector<std::u32string> parse_cs(const std::string& line, std::u32string& question);
+
+    // ---- CC dialect helpers ----
+    bool is_cc_token(const std::string& w) const;
+    bool eval_if_cc(const std::string& line);   // IF $var OP val JMP label|$var = val
+    void exec_assign_cc(const std::string& line); // $var OP value (OP: = + - * / %)
+    bool exec_switch_cc(const std::string& rest);  // SWITCH $var N + case lines
+    StepResult exec_csq(const std::string& rest);  // choice: ・/- lines -> $B
+    void load_def_vars();                        // NUM $var default from *.def
 };
 
 } // namespace fgos

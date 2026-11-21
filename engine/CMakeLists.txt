@@ -33,6 +33,7 @@ add_executable(fgos
     src/fgf.cpp
     src/bmp.cpp
     src/audio.cpp
+    src/ogg.cpp
     src/text.cpp
     src/script.cpp
 )

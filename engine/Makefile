@@ -10,7 +10,7 @@ LDFLAGS  += -L/usr/lib/x86_64-linux-gnu
 LDLIBS   += -l:libSDL2-2.0.so.0 -lm
 
 SRC = src/main.cpp src/cp932.cpp src/psf.cpp src/fgf.cpp src/bmp.cpp \
-      src/audio.cpp src/text.cpp src/script.cpp
+      src/audio.cpp src/ogg.cpp src/text.cpp src/script.cpp
 OBJ = $(SRC:.cpp=.o)
 BIN = fgos
 
@@ -24,6 +24,7 @@ src/%.o: src/%.cpp
 
 src/text.o: src/text.cpp third_party/stb_truetype.h
 src/cp932.o: src/cp932.cpp src/cp932_table.inc
+src/ogg.o: src/ogg.cpp third_party/stb_vorbis.c src/ogg.h
 
 clean:
 	rm -f $(OBJ) $(BIN)

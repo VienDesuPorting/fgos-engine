@@ -69,6 +69,11 @@ cd engine && make
 SadisticMedicine.mdf+.mds> <выход>` (или любым риппером cue/bin). Без папки
 CDDA движок продолжит без музыки, отметив это в логе.
 
+Те же треки работают и на **оригинальном** `Fgos.exe` без физического CD:
+`tools/winmm_proxy/` — прокси `winmm.dll`, который кладётся рядом с exe и
+эмулирует MCI cdaudio через `CDDA\trackNN.wav` (луп и звуки WVP работают;
+подробности — tools/winmm_proxy/README.md, анализ — docs/FORMATS.md §6.1).
+
 > Если SDL2-dev ставится без root: `apt-get download libsdl2-dev && dpkg -x
 > libsdl2-dev*.deb sdl2dev && make SDL_PREFIX=$PWD/sdl2dev/usr` — заголовки
 > подхватятся из распакованного пакета, линковка идёт с системной libSDL2.

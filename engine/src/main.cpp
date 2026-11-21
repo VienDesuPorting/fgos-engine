@@ -56,6 +56,7 @@ struct GameHost : Host {
     std::string game_dir;
     DirIndex sound_dir;        // Sound/*.wav  (SE, 22050 mono)
     DirIndex cdda_dir;         // CDDA/trackNN.wav (CD-DA BGM ripped from disc)
+    DirIndex se_dir;           // se/*.ogg (CC: unpacked se.pd, 44100 Vorbis)
     FGFArchive event_fgf;      // 16Bit/event.fgf preferred
     FGFArchive system_fgf;     // 16Bit/system.fgf — UI sprites (sf-001/002)
     Audio audio;
@@ -179,6 +180,62 @@ struct GameHost : Host {
         audio.play_se(p);
     }
     void se_stop() override { audio.stop_se(); }
+
+    // ---------------- Host: Cross Channel (logged stubs) ----------------
+    // SE comes from the unpacked se.pd (game_dir/se, PackOnly container,
+    // plain Ogg Vorbis 44.1 kHz); voice/bgm need voice.pd/bgm.pd which are
+    // not unpacked yet. Slot semantics: 0=voice 1=BGM 2/3=SE (cc.exe WVP).
+    void audio_play(int slot, const std::string& file, int f1, int, int) override {
+        const char* ch_name[] = {"voice", "bgm", "se", "se2"};
+        const char* nm = slot >= 0 && slot < 4 ? ch_name[slot] : "?";
+        if (slot != Audio::Se && slot != Audio::Se2) {
+            log(std::string("cc audio[") + nm + "]: " + file +
+                " — needs voice.pd/bgm.pd (not unpacked yet)");
+            return;
+        }
+        std::string path = se_dir.find(file);   // case-insensitive
+        if (path.empty()) {
+            log(std::string("cc audio[") + nm + "]: missing " + file);
+            return;
+        }
+        audio.play(slot == Audio::Se ? Audio::Se : Audio::Se2, path, f1 != 0);
+        log(std::string("cc audio[") + nm + "]: playing " + file +
+            (f1 ? " (loop)" : ""));
+    }
+    void audio_stop_slot(int slot) override {
+        if (slot >= 0 && slot < 4) audio.stop((Audio::Slot)slot);
+    }
+    void system_se(int n, int mode) override {
+        // SEF n mode: system sound by number; 9/10/99/101 map into se.pd,
+        // 0/109/152/153/155 are install-dir sounds we do not have yet
+        char name[16];
+        std::snprintf(name, sizeof name, "se%03d.ogg", n);
+        std::string path = se_dir.find(name);
+        if (path.empty()) {
+            log("cc sef " + std::to_string(n) + " mode " + std::to_string(mode) +
+                ": not in se.pd (system sound, needs Sound/ dir)");
+            return;
+        }
+        audio.play(Audio::Se, path, mode == 1);
+    }
+    void movie_play(const std::string& name, int flag) override {
+        log("cc movie: " + name + (flag ? " (loop)" : ""));
+    }
+    void movie_stop() override { log("cc movie: stop"); }
+    void load_cg_file(int layer, const std::string& name) override {
+        log("cc cg[" + std::to_string(layer) + "]: " + name);
+    }
+    void window_open(int id, const std::string& mode, int x, int y, int w, int h) override {
+        log("cc window " + std::to_string(id) + " open: " + mode +
+            " " + std::to_string(x) + "," + std::to_string(y) +
+            " " + std::to_string(w) + "x" + std::to_string(h));
+    }
+    void window_close(int id) override {
+        log("cc window " + std::to_string(id) + " close");
+    }
+    void cc_misc(const std::string& cmd, const std::string& args) override {
+        log("cc misc: " + cmd + (args.empty() ? "" : " " + args));
+    }
 
     // ---------------- Host: interaction ----------------
     int show_menu(const std::u32string& title, int type) override {
@@ -511,6 +568,7 @@ static bool find_font(const std::string& arg, std::string& out) {
 
 int main(int argc, char** argv) {
     std::string game_dir = "SadisticMedicine", font_arg, shot_dir, surname_arg, given_arg;
+    std::string entry_arg = "start", dialect_arg = "auto", enc_arg = "auto";
     int headless_clicks = 0, scale = 1, delay_ms = 0;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -523,12 +581,22 @@ int main(int argc, char** argv) {
         else if (a == "--surname") surname_arg = next();
         else if (a == "--given") given_arg = next();
         else if (a == "--delay") delay_ms = std::atoi(next().c_str());
+        else if (a == "--entry") entry_arg = next();
+        else if (a == "--dialect") dialect_arg = next();   // auto|fgos|cc
+        else if (a == "--encoding") enc_arg = next();      // auto|cp932|cp1251
         else if (a == "--help") {
-            std::printf("fgos [--gamedir DIR] [--font TTF] [--headless N] "
+            std::printf("fgos [--gamedir DIR] [--entry NAME] [--dialect auto|fgos|cc] "
+                        "[--encoding auto|cp932|cp1251] [--font TTF] [--headless N] "
                         "[--scale N] [--screenshot-dir DIR] [--surname X] [--given Y] [--delay ms]\n");
             return 0;
         }
     }
+    Dialect dialect = Dialect::Auto;
+    if (dialect_arg == "fgos") dialect = Dialect::FGOS;
+    else if (dialect_arg == "cc") dialect = Dialect::CC;
+    Enc enc = Enc::Auto;
+    if (enc_arg == "cp932") enc = Enc::CP932;
+    else if (enc_arg == "cp1251") enc = Enc::CP1251;
 
     GameHost host;
     host.game_dir = game_dir;
@@ -572,12 +640,24 @@ int main(int argc, char** argv) {
             host.renderer = SDL_CreateRenderer(host.window, -1, SDL_RENDERER_SOFTWARE);
     }
 
-    // game data
+    // game data (event.fgf is an FGOS asset; CC graphics live in PackPlus
+    // archives that are not unpacked yet — missing fgf is not fatal there)
+    bool cc_mode = dialect == Dialect::CC;
+    if (dialect == Dialect::Auto) {   // same sniff as Interpreter::boot
+        DirIndex probe;
+        probe.scan(game_dir + "/script");
+        for (auto& kv : probe.entries())
+            if (ends_with_ci(kv.first, ".dsf")) { cc_mode = true; break; }
+    }
     std::string fgf16 = game_dir + "/16Bit/event.fgf";
     std::string fgf8 = game_dir + "/8Bit/event.fgf";
     if (!host.event_fgf.open(file_exists(fgf16) ? fgf16 : fgf8)) {
-        std::fprintf(stderr, "fgos: cannot open event.fgf in %s\n", game_dir.c_str());
-        return 1;
+        if (cc_mode)
+            std::printf("fgos: no event.fgf (CC mode: graphics via .pd archives — not unpacked)\n");
+        else {
+            std::fprintf(stderr, "fgos: cannot open event.fgf in %s\n", game_dir.c_str());
+            return 1;
+        }
     }
     std::string sys16 = game_dir + "/16Bit/system.fgf";
     std::string sys8 = game_dir + "/8Bit/system.fgf";
@@ -587,18 +667,23 @@ int main(int argc, char** argv) {
         std::printf("fgos: system.fgf not found (no click indicator)\n");
     host.sound_dir.scan(game_dir + "/Sound");
     host.cdda_dir.scan(game_dir + "/CDDA");
-    std::printf("fgos: event.fgf: %zu entries, sound: %zu files, cdda: %zu tracks\n",
+    host.se_dir.scan(game_dir + "/se");   // CC: unpacked se.pd (121 ogg)
+    std::printf("fgos: event.fgf: %zu entries, sound: %zu files, cdda: %zu tracks, cc-se: %zu\n",
                 host.event_fgf.entries().size(), host.sound_dir.entries().size(),
-                host.cdda_dir.entries().size());
+                host.cdda_dir.entries().size(), host.se_dir.entries().size());
     host.audio.init();
 
     Interpreter interp(host);
     if (!surname_arg.empty()) interp.surname = utf8_to_utf32(surname_arg);
     if (!given_arg.empty()) interp.given_name = utf8_to_utf32(given_arg);
-    if (!interp.boot(game_dir, "start")) {
-        std::fprintf(stderr, "fgos: cannot load start.psf from %s\n", game_dir.c_str());
+    if (!interp.boot(game_dir, entry_arg, dialect, enc)) {
+        std::fprintf(stderr, "fgos: cannot load entry script '%s' from %s\n",
+                     entry_arg.c_str(), game_dir.c_str());
         return 1;
     }
+    std::printf("fgos: dialect: %s (entry %s, encoding %s)\n",
+                interp.dialect() == Dialect::CC ? "Cross Channel" : "FGOS",
+                interp.current_file().c_str(), enc_arg.c_str());
 
     // ---- main loop ----
     if (host.headless) {

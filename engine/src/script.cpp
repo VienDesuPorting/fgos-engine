@@ -1,7 +1,9 @@
 #include "script.h"
 #include "util.h"
 #include <cctype>
+#include <cstdlib>
 #include <algorithm>
+#include <set>
 
 namespace fgos {
 
@@ -18,19 +20,76 @@ static std::string first_word(const std::string& s) {
     return s.substr(0, i);
 }
 
-bool Interpreter::boot(const std::string& game_dir, const std::string& entry) {
+// split a command tail into whitespace-separated words (ASCII space/tab;
+// fullwidth space U+3000 survives as part of text arguments)
+static std::vector<std::string> split_words(const std::string& s) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : s) {
+        if (c == ' ' || c == '\t') {
+            if (!cur.empty()) { out.push_back(cur); cur.clear(); }
+        } else cur += c;
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+static bool parse_int(const std::string& s, int& out) {
+    if (s.empty()) return false;
+    const char* p = s.c_str();
+    char* end = nullptr;
+    long v = std::strtol(p, &end, 10);
+    if (end == p) return false;
+    out = (int)v;
+    return true;
+}
+
+bool Interpreter::boot(const std::string& game_dir, const std::string& entry,
+                       Dialect dialect, Enc enc) {
     script_dir_.scan(game_dir + "/script");
     if (script_dir_.empty()) return false;
+    enc_override_ = enc;
+    if (dialect == Dialect::Auto) {
+        dialect_ = Dialect::FGOS;
+        for (auto& kv : script_dir_.entries())
+            if (ends_with_ci(kv.first, ".dsf")) { dialect_ = Dialect::CC; break; }
+    } else {
+        dialect_ = dialect;
+    }
+    if (dialect_ == Dialect::CC) load_def_vars();
     return jump_file(entry);
+}
+
+// CC *.def files: "NUM $var default" declarations (global/system/player/omake)
+void Interpreter::load_def_vars() {
+    static const char* defs[] = {"global.def", "system.def", "player.def",
+                                 "omake.def"};
+    for (const char* name : defs) {
+        std::string path = script_dir_.find(name);
+        if (path.empty()) continue;
+        PSF def;
+        if (!def.load(path, enc_override_)) continue;
+        for (auto& l : def.lines) {
+            std::string s = strip(l);
+            if (s.compare(0, 4, "NUM ") != 0) continue;   // // comments, blanks
+            std::vector<std::string> w = split_words(s.substr(4));
+            if (w.size() >= 2 && !w[0].empty() && w[0][0] == '$') {
+                std::string key = w[0].substr(1);
+                if (vars_.find(key) == vars_.end()) var_set(key, w[1]);
+            }
+        }
+    }
 }
 
 bool Interpreter::jump_file(const std::string& name) {
     std::string path = script_dir_.find(name, ".psf");
+    if (path.empty()) path = script_dir_.find(name, ".dsf");
     if (path.empty()) {
         host_.log("jump_file: not found: " + name);
         return false;
     }
-    if (!cur_.load(path)) return false;
+    if (!cur_.load(path, enc_override_)) return false;
+    cur_path_ = path;
     pc_ = 0;
     pending_.clear();
     index_labels();
@@ -79,6 +138,10 @@ void Interpreter::var_set(const std::string& name, const std::string& value) {
     for (auto& c : k)
         if (c >= 'A' && c <= 'Z') c += 32;
     vars_[k] = value;
+}
+
+int Interpreter::var_get_int(const std::string& name, int def) {
+    return std::atoi(var_get(name).c_str());
 }
 
 std::u32string Interpreter::substitute_names(const std::u32string& s) const {
@@ -164,6 +227,153 @@ bool Interpreter::flush_text() {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// CC dialect command set — the 48 named tokens from the cc.exe table
+// (0x9f0f0) plus the .def-only NUM/SYSTEMSET/DEFAULT.
+// ---------------------------------------------------------------------------
+static const std::set<std::string>& cc_tokens() {
+    static const std::set<std::string> tokens = {
+        "TEXT", "CSQ", "TH", "TL", "TP", "TC", "TN", "TWS", "TWP", "TS",
+        "FSZ", "FCO", "SCL", "SCM", "BC", "GL", "GI", "GO", "GP", "GD",
+        "GS", "CIN", "CR", "CSI", "CSO", "CSC", "SEF", "CP", "AL", "WVP",
+        "WVS", "MVP", "MVS", "SWITCH", "IF", "ELSE", "RD", "JMP", "JF",
+        "CALL", "RET", "WT", "WOPEN", "WCLOSE", "DST", "GEF",
+        "NUM", "SYSTEMSET", "DEFAULT",
+    };
+    return tokens;
+}
+
+bool Interpreter::is_cc_token(const std::string& w) const {
+    return cc_tokens().count(w) != 0;
+}
+
+// CC assignment: "$var OP value", OP in {= + - * / %}, value int or $var.
+// (cc.exe 0x415f90: sscanf "$%s %s $%s" / "$%s %s %d", single-char ops)
+void Interpreter::exec_assign_cc(const std::string& line) {
+    std::vector<std::string> w = split_words(line);
+    if (w.size() < 3 || w[0][0] != '$') return;
+    std::string name = w[0].substr(1);
+    const std::string& op = w[1];
+    int value = 0;
+    if (!w[2].empty() && w[2][0] == '$') value = var_get_int(w[2].substr(1));
+    else if (!parse_int(w[2], value)) return;
+    int cur = var_get_int(name);
+    int nv = value;
+    if (op == "=") nv = value;
+    else if (op == "+") nv = cur + value;
+    else if (op == "-") nv = cur - value;
+    else if (op == "*") nv = cur * value;
+    else if (op == "/") nv = value ? cur / value : 0;
+    else if (op == "%") nv = value ? cur % value : 0;
+    else return;
+    var_set(name, std::to_string(nv));
+}
+
+// CC condition: "IF $var OP value ACTION" where OP in {== != < >} and
+// ACTION is "JMP label" or an assignment ("$B = 1").
+bool Interpreter::eval_if_cc(const std::string& line) {
+    std::vector<std::string> w = split_words(line);
+    if (w.size() < 5 || w[0] != "IF" || w[1].empty() || w[1][0] != '$')
+        return true;   // unparseable: don't block the story
+    int lhs = var_get_int(w[1].substr(1));
+    int rhs = 0;
+    if (!w[3].empty() && w[3][0] == '$') rhs = var_get_int(w[3].substr(1));
+    else if (!parse_int(w[3], rhs)) return true;
+    bool cond = false;
+    if (w[2] == "==") cond = lhs == rhs;
+    else if (w[2] == "!=") cond = lhs != rhs;
+    else if (w[2] == "<") cond = lhs < rhs;
+    else if (w[2] == ">") cond = lhs > rhs;
+    else return true;
+    if (!cond) return false;
+    if (w[4] == "JMP" && w.size() >= 6) {
+        jump_label(w[5]);
+    } else {
+        // join the remaining words back into "$var OP value"
+        std::string act;
+        for (size_t i = 4; i < w.size(); i++) {
+            if (!act.empty()) act += ' ';
+            act += w[i];
+        }
+        exec_assign_cc(act);
+    }
+    return false;
+}
+
+// CC SWITCH: "SWITCH $var N" then N case lines "K label"; on match jump to
+// the label, else scan ahead for a DEFAULT/ELSE line (dead in shipped
+// scripts — cc.exe 0x4165d0 scans the raw buffer the same way).
+bool Interpreter::exec_switch_cc(const std::string& rest) {
+    std::vector<std::string> w = split_words(rest);
+    if (w.size() < 2 || w[0].empty() || w[0][0] != '$') return false;
+    int val = var_get_int(w[0].substr(1));
+    int n = 0;
+    if (!parse_int(w[1], n)) return false;
+    for (int i = 0; i < n && pc_ < (int)cur_.lines.size(); i++) {
+        std::string cline = strip(cur_.lines[pc_++]);
+        std::vector<std::string> cw = split_words(cline);
+        int k = 0;
+        if (cw.size() >= 2 && parse_int(cw[0], k) && k == val) {
+            jump_label(cw[1]);
+            return true;
+        }
+    }
+    // no matching case: find DEFAULT/ELSE at a line start (scan to EOF)
+    for (int j = pc_; j < (int)cur_.lines.size(); j++) {
+        std::string s = strip(cur_.lines[j]);
+        if (s.compare(0, 7, "DEFAULT") == 0 || s.compare(0, 4, "ELSE") == 0) {
+            pc_ = j + 1;
+            return true;
+        }
+    }
+    return true;
+}
+
+// option line of a CC choice block: fullwidth '・' (CP932 0x8145, optionally
+// after a fullwidth space 0x8140) — or '-' for the russian patch texts
+static std::string cc_option_text(const std::string& raw, bool& is_option) {
+    size_t i = 0;
+    // skip leading ASCII whitespace and fullwidth spaces
+    while (i < raw.size()) {
+        if (raw[i] == ' ' || raw[i] == '\t') { i++; continue; }
+        if ((unsigned char)raw[i] == 0x81 && i + 1 < raw.size() &&
+            (unsigned char)raw[i + 1] == 0x40) { i += 2; continue; }
+        break;
+    }
+    is_option = false;
+    if (i + 1 < raw.size() && (unsigned char)raw[i] == 0x81 &&
+        (unsigned char)raw[i + 1] == 0x45) {
+        is_option = true;
+        i += 2;                       // past '・'
+    } else if (i < raw.size() && raw[i] == '-') {
+        is_option = true;
+        i += 1;
+    }
+    if (!is_option) return std::string();
+    // trim one separator space after the marker
+    if (i < raw.size() && raw[i] == ' ') i++;
+    return raw.substr(i);
+}
+
+// CC choice: "CSQ 0 f1..fN" (flags per option, all 1s in shipped scripts),
+// options = following ・/- lines, selection -> $B (1-based; same convention
+// as FGOS CS -> $B; confirmed by "CALL cca0004 / IF $B == 1 JMP ..." usage)
+StepResult Interpreter::exec_csq(const std::string& rest) {
+    std::vector<std::string> w = split_words(rest);
+    (void)w;   // flags: every shipped flag is 1 (enabled); TODO surface them
+    std::vector<std::u32string> opts;
+    while (pc_ < (int)cur_.lines.size()) {
+        bool is_opt = false;
+        std::string text = cc_option_text(cur_.lines[pc_], is_opt);
+        if (!is_opt) break;
+        opts.push_back(decode_line(text));
+        pc_++;
+    }
+    int sel = opts.empty() ? 1 : host_.show_choice(U"", opts);
+    var_set("B", std::to_string(sel));
+    return StepResult::Continue;
+}
+
 StepResult Interpreter::step() {
     if (end_requested_) return StepResult::Ended;
     if (page_wait_) {
@@ -180,6 +390,19 @@ StepResult Interpreter::step() {
         if (tp_clear_) { tp_clear_ = false; return StepResult::Continue; }
     }
     if (pc_ >= (int)cur_.lines.size()) {
+        // CC: falling off the end of a CALLed file behaves like RET
+        if (dialect_ == Dialect::CC && !call_stack_.empty()) {
+            CallFrame f = call_stack_.back();
+            call_stack_.pop_back();
+            if (cur_path_ != f.path) {
+                cur_.load(f.path, enc_override_);
+                cur_path_ = f.path;
+                index_labels();
+                trace_files.push_back(cur_.file_name);
+            }
+            pc_ = f.pc;
+            return StepResult::Continue;
+        }
         host_.log("script fell off the end of " + cur_.file_name);
         return StepResult::Ended;
     }
@@ -191,6 +414,127 @@ StepResult Interpreter::step() {
     if (line.empty() || line[0] == '/') return StepResult::Continue; // comment
     if (line[0] == ':') return StepResult::Continue;                 // label def
 
+    if (dialect_ == Dialect::CC) {
+        // ---- CC: '$' assignment, digit case lines, token dispatch,
+        //      everything else is narrative TEXT (engine fallback) ----
+        if (line[0] == '$') { exec_assign_cc(line); return StepResult::Continue; }
+        if (std::isdigit((unsigned char)line[0])) return StepResult::Continue; // SWITCH case line
+
+        std::string word = first_word(line);
+        std::string rest = line.size() > word.size() ? strip(line.substr(word.size())) : "";
+
+        if (!is_cc_token(word)) {
+            // narrative text (CP932 lead bytes / CP1251 Cyrillic / "Misato:" etc.)
+            pending_.push_back(decode_line(line));
+            return StepResult::Continue;
+        }
+
+        std::vector<std::string> w = split_words(rest);
+        auto arg_int = [&](size_t idx, int def) -> int {
+            int v = 0;
+            if (idx < w.size() && parse_int(w[idx], v)) return v;
+            return def;
+        };
+        auto arg_str = [&](size_t idx, const char* def) -> std::string {
+            return idx < w.size() ? w[idx] : std::string(def);
+        };
+
+        // ---- text output (same NVL machinery as FGOS) ----
+        if (word == "TP") {
+            flush_wait_ = true;
+            flush_text();
+            page_wait_ = true;
+            tp_clear_ = true;
+            return StepResult::WaitClick;
+        }
+        if (word == "TL" || word == "TH") {
+            flush_wait_ = (word == "TL");
+            if (!flush_text()) { page_wait_ = true; return StepResult::WaitClick; }
+            return flush_wait_ ? StepResult::WaitClick : StepResult::Continue;
+        }
+        // ---- interaction ----
+        if (word == "CSQ") return exec_csq(rest);
+        // ---- flow ----
+        if (word == "JMP") { jump_label(rest); return StepResult::Continue; }
+        if (word == "JF") {
+            if (rest.empty()) return StepResult::Continue;
+            if (!jump_file(strip(rest))) return StepResult::Ended;
+            return StepResult::Continue;
+        }
+        if (word == "CALL") {
+            if (call_stack_.size() >= 7) {   // engine cap (cc.exe 0x415b29)
+                host_.log("CALL " + rest + " ignored: call stack full (7)");
+                return StepResult::Continue;
+            }
+            CallFrame f{cur_path_, pc_};
+            if (!jump_file(strip(rest))) return StepResult::Continue; // not found: skip
+            call_stack_.push_back(f);
+            return StepResult::Continue;
+        }
+        if (word == "RET") {
+            if (call_stack_.empty()) return StepResult::Continue;
+            CallFrame f = call_stack_.back();
+            call_stack_.pop_back();
+            if (cur_path_ != f.path) {
+                cur_.load(f.path, enc_override_);
+                cur_path_ = f.path;
+                index_labels();
+                trace_files.push_back(cur_.file_name);
+            }
+            pc_ = f.pc;
+            return StepResult::Continue;
+        }
+        if (word == "IF") { eval_if_cc(line); return StepResult::Continue; }
+        if (word == "SWITCH") { exec_switch_cc(rest); return StepResult::Continue; }
+        if (word == "ELSE" || word == "RD" || word == "DEFAULT")
+            return StepResult::Continue;   // SWITCH-structure no-ops
+        // ---- graphics ----
+        if (word == "GL") {
+            std::string file = arg_str(1, "");
+            if (!file.empty() && file.find('.') == std::string::npos) file += ".png";
+            host_.load_cg_file(arg_int(0, 0), file);
+            // viewed-CG flag: GL 0 evcc0013a -> $CGevcc0013a = 1 (omake.def
+            // declares exactly these; engine tracks them for the gallery)
+            if (file.size() >= 3 && file.compare(0, 2, "ev") == 0)
+                var_set("CG" + file.substr(0, file.find_last_of('.')), "1");
+            return StepResult::Continue;
+        }
+        if (word == "GI" || word == "GO" || word == "GS") {
+            host_.layer_op(word[1], arg_int(0, 0), arg_int(1, 0));
+            return StepResult::Continue;
+        }
+        if (word == "GP") { host_.layer_pos(arg_int(0, 0), arg_int(1, 0), arg_int(2, 0)); return StepResult::Continue; }
+        if (word == "BC") { host_.box_clear(arg_int(0, 0), arg_int(1, 0), arg_int(2, 0)); return StepResult::Continue; }
+        if (word == "FCO") { host_.font_color(arg_int(0, 255), arg_int(1, 255), arg_int(2, 255)); return StepResult::Continue; }
+        if (word == "FSZ") { host_.font_size(arg_int(0, 23)); return StepResult::Continue; }
+        // ---- audio / video ----
+        if (word == "WVP") {
+            std::string file = arg_str(1, "");
+            if (!file.empty() && file.find('.') == std::string::npos) file += ".ogg";
+            host_.audio_play(arg_int(0, 0), file, arg_int(2, 0), arg_int(3, 0), arg_int(4, 0));
+            return StepResult::Continue;
+        }
+        if (word == "WVS") { host_.audio_stop_slot(arg_int(0, 0)); return StepResult::Continue; }
+        if (word == "SEF") { host_.system_se(arg_int(0, 0), arg_int(1, 0)); return StepResult::Continue; }
+        if (word == "MVP") { host_.movie_play(arg_str(0, ""), arg_int(1, 0)); return StepResult::Continue; }
+        if (word == "MVS") { host_.movie_stop(); return StepResult::Continue; }
+        // ---- timing / windows ----
+        if (word == "WT") { host_.wait_ms(arg_int(0, 0), arg_int(1, 0)); return StepResult::Continue; }
+        if (word == "WOPEN") {
+            // WOPEN id MODE x y w h — mode is a word (NOVEL/DEMO/TITLE/MOVIE/
+            // SINARIO/SKIP/AUTO/COM); the coords may be absent in practice
+            std::string mode = arg_str(1, "NOVEL");
+            host_.window_open(arg_int(0, 0), mode, arg_int(2, 0), arg_int(3, 0),
+                              arg_int(4, 640), arg_int(5, 480));
+            return StepResult::Continue;
+        }
+        if (word == "WCLOSE") { host_.window_close(arg_int(0, 0)); return StepResult::Continue; }
+        // ---- rare/dead-in-corpus commands: surfaced for observability ----
+        host_.cc_misc(word, rest);
+        return StepResult::Continue;
+    }
+
+    // ---- FGOS dialect (Sadistic Medicine) — unchanged ----------------------
     // narrative text: CP932 lead byte / halfwidth kana / '&' (name marker)
     unsigned char b0 = (unsigned char)line[0];
     if (cp932_is_lead(b0) || (b0 >= 0xA1 && b0 <= 0xDF) || b0 == '&') {

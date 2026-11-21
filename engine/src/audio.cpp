@@ -1,4 +1,5 @@
 #include "audio.h"
+#include "ogg.h"
 #include "util.h"
 #include <cstring>
 #include <vector>
@@ -6,7 +7,7 @@
 
 namespace fgos {
 
-// ---- minimal RIFF/WAVE PCM parser (game files: PCM16 mono 22050 Hz) ----
+// ---- minimal RIFF/WAVE PCM parser (FGOS files: PCM16 mono 22050 Hz) ----
 static bool parse_wav(const std::vector<uint8_t>& d, int& rate, int& ch, int& bits,
                       std::vector<int16_t>& out) {
     if (d.size() < 12 || std::memcmp(d.data(), "RIFF", 4) != 0 ||
@@ -79,45 +80,41 @@ void Audio::shutdown() {
 void Audio::lock() { if (have_device_) SDL_LockAudioDevice((SDL_AudioDeviceID)(intptr_t)device_); }
 void Audio::unlock() { if (have_device_) SDL_UnlockAudioDevice((SDL_AudioDeviceID)(intptr_t)device_); }
 
-bool Audio::play_bgm(const std::string& path, bool loop) {
-    int rate, ch, bits;
+bool Audio::play(Slot slot, const std::string& path, bool loop) {
+    std::vector<uint8_t> raw = slurp_file(path);
+    if (raw.empty()) return false;
+    int rate = 44100, ch = 2, bits = 16;
     std::vector<int16_t> smp;
-    if (!parse_wav(slurp_file(path), rate, ch, bits, smp)) return false;
+    if (raw.size() >= 4 && !std::memcmp(raw.data(), "OggS", 4)) {
+        if (!ogg_decode(raw, rate, ch, smp)) return false;
+    } else if (!parse_wav(raw, rate, ch, bits, smp)) {
+        return false;
+    }
+    Channel& c = ch_[slot];
     lock();
-    bgm_.samples = std::move(smp);
-    bgm_.rate = rate; bgm_.ch = ch;
-    bgm_.step_q8 = out_rate_ ? (uint32_t)(((uint64_t)rate << 8) / out_rate_) : 256;
-    bgm_.pos_q8 = 0;
-    bgm_.loop = loop;
-    bgm_.playing = true;
+    c.samples = std::move(smp);
+    c.rate = rate; c.ch = ch;
+    c.step_q8 = out_rate_ ? (uint32_t)(((uint64_t)rate << 8) / out_rate_) : 256;
+    c.pos_q8 = 0;
+    c.loop = loop;
+    c.playing = true;
     unlock();
     return true;
 }
 
-bool Audio::play_se(const std::string& path) {
-    int rate, ch, bits;
-    std::vector<int16_t> smp;
-    if (!parse_wav(slurp_file(path), rate, ch, bits, smp)) return false;
+void Audio::stop(Slot slot) {
     lock();
-    se_.samples = std::move(smp);
-    se_.rate = rate; se_.ch = ch;
-    se_.step_q8 = out_rate_ ? (uint32_t)(((uint64_t)rate << 8) / out_rate_) : 256;
-    se_.pos_q8 = 0;
-    se_.loop = false;
-    se_.playing = true;
+    ch_[slot].playing = false;
+    ch_[slot].samples.clear();
     unlock();
-    return true;
 }
-
-void Audio::stop_bgm() { lock(); bgm_.playing = false; bgm_.samples.clear(); unlock(); }
-void Audio::stop_se() { lock(); se_.playing = false; se_.samples.clear(); unlock(); }
 
 void Audio::mix(uint8_t* stream, int len) {
     std::memset(stream, 0, (size_t)len);
     const int frames = len / 4;   // stereo s16 output
     int16_t* out = (int16_t*)stream;
-    for (int ci = 0; ci < 2; ci++) {
-        Channel& c = ci == 0 ? bgm_ : se_;
+    for (int ci = 0; ci < 4; ci++) {
+        Channel& c = ch_[ci];
         const size_t nframes = c.frames();
         if (!c.playing || !nframes) continue;
         for (int k = 0; k < frames; k++) {
