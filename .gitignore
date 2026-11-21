@@ -1,0 +1,20 @@
+# build
+engine/fgos
+engine/src/*.o
+build/
+# runtime output
+shots/
+*.bmp
+*.png
+!docs/img/*.png
+# game data — never commit
+SadisticMedicine/
+game/
+*.psf
+*.fgf
+*.wav
+*.avi
+*.SAV
+# local extracted SDL dev package
+sdl2dev/
+debs/
