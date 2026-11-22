@@ -17,11 +17,15 @@
 #include "util.h"
 #include "cp932.h"
 #include "name_dict.h"
+#include "sav.h"
 #include <SDL.h>
 #include <cstring>
 #include <cstdio>
+#include <ctime>
 #include <vector>
 #include <string>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 using namespace fgos;
 
@@ -51,7 +55,7 @@ static const int NVL_MAX_LINES = 13;
 static const int NVL_MARGIN_L = 9;    // glyph left edge lands at x≈11-13 like the reference
 static const int NVL_MARGIN_R = 17;
 static const int NVL_BASELINE0 = 31;   // baseline of line 0 (glyph top ≈ 11)
-static const int NVL_DIM_ALPHA = 102;  // 40% toward (0,0,10)
+static const int NVL_DIM_SUB = 64;     // NVL dim: v -> max(0, v-64), 0x4027f0(4)
 
 struct GameHost : Host {
     // --- environment ---
@@ -61,10 +65,16 @@ struct GameHost : Host {
     DirIndex se_dir;           // se/*.ogg (CC: unpacked se.pd, 44100 Vorbis)
     FGFArchive event_fgf;      // 16Bit/event.fgf preferred
     FGFArchive system_fgf;     // 16Bit/system.fgf — UI sprites (sf-001/002)
+    FGFArchive save_fgf;       // 16Bit/save.fgf — confirm panel + YES/NO
+    FGFArchive load_fgf;       // 16Bit/load.fgf
+    FGFArchive quit_fgf;       // 16Bit/quit.fgf
     Audio audio;
     Font font;
-    Font font_small;   // 18px bold mincho: name-entry field glyphs
+    Font font_small;   // 18px crisp mincho: name-entry field glyphs
     Font font_cand;    // 18px crisp gothic: name-entry candidate table
+    Font font_slot;    // 18px antialiased gothic: save-slot data lines
+                       // (crisp snap fattens thin strokes until a dense
+                       // line of glyphs merges — verified against PIL)
 
     // --- frame composition ---
     SDL_Surface* frame = nullptr;      // 640x480 ARGB8888
@@ -167,6 +177,242 @@ struct GameHost : Host {
     static constexpr int NE_NAME_X[2] = {155, 298}, NE_NAME_CELL = 20,
                          NE_NAME_Y = 87;
 
+    // --- save system (CFgosData, Fgos.exe 0x407e80 save / 0x408220 load) ---
+    // Right-click while reading opens the context menu (sf-022: labels
+    // スクリーン/メッセージ/効果音/BGM/セーブ/ロード/ヘルプ/終了 baked into the
+    // bitmap). セーブ/ロード open the 10-slot list: sf-025 (save) / sf-026
+    // (load) 360x200 panels with 「ファイル 1..10」 labels baked in at a
+    // ~19.5px pitch; the engine draws the slot data (player name + save
+    // time "%s %s%s %d/%02d/%02d %02d:%02d", 0x40b5c4) beside each label —
+    // empty slot => 「｜データがありません｜」 (0x421074). Picking a slot asks
+    // for confirmation (save.fgf/load.fgf svf/lf-001 240x120 panels +
+    // YES/NO buttons svf-002..005). The original writes ./SYSTEM/GAME%d.sav
+    // (1..10; slot 0 = the toolbar << quickload slot). The four settings
+    // items open the config screen (window type 13, sf-017 — same screen
+    // as the title menu), ヘルプ the help screen (type 15), 終了 the quit
+    // confirm (quit.fgf). Panel placement is centered — no reference
+    // capture of the open menu yet; to be trued up against a wine
+    // screenshot later.
+    enum class Ov { None, Ctx, SlotList, Confirm };
+    Ov overlay = Ov::None;
+    int ov_sel = 0;               // ctx item / slot (0-based)
+    int ov_slot_mode = 0;         // SlotList: 1 = save, 2 = load
+    int confirm_kind = 0;         // Confirm: 0 = save, 1 = load, 2 = quit
+    int confirm_slot = 0;
+    bool confirm_on_yes = false;  // hover state of the YES button
+    SDL_Surface* spr_ctx_menu = nullptr;    // sf-022 (300x160, 8 rows)
+    SDL_Surface* spr_slots[2] = {};         // sf-025 save / sf-026 load
+    SDL_Surface* spr_sphere = nullptr;      // sf-021 cell 0 (48x30 bullet)
+    SDL_Surface* spr_confirm[3] = {};       // svf-001 / lf-001 / qf-001
+    SDL_Surface* spr_btn_yes[2] = {};       // normal / highlight
+    SDL_Surface* spr_btn_no[2] = {};        // normal / highlight
+    int cur_cd_track = 0;         // last CDP n -> G_CDTRACK
+    int cur_cg_number = -1;       // last GL n -> G_GRPINDEX
+    bool ctx_allowed = false;     // context menu only at a reading wait
+    bool just_loaded = false;     // a load happened mid-wait: stay put
+    bool quit_requested = false;  // quit confirm YES
+    // settings (context menu opens the config screen; keys act on it —
+    // the sf-017 selection markers are not reversed yet)
+    bool cfg_fullscreen = false;
+    int cfg_speed = 1;            // 0 遅い / 1 標準 / 2 速い / 3 ウェイト無し
+    bool cfg_sound = true;
+    static const int CTX_N = 8;
+    // sf-022 is a 3-column sheet (100x160 each): col0 normal, col1 the
+    // red-purple SELECTED tint, col2 pressed (col0/col2 are near-identical,
+    // 14512/16000 px). The menu shows ONE column; the selected row blits
+    // its 100x20 strip from col1 — the original's highlight mechanism.
+    static constexpr int CTX_X = 270, CTX_Y = 160, CTX_W = 100, CTX_H = 160,
+                         CTX_ROW_H = 20;
+    static constexpr int SLOT_PX = 140, SLOT_PY = 140, SLOT_N = 10;
+    // label pitch measured on the sf-025 panel: ファイル 1 at y=10,
+    // ファイル 10 at y=186 -> 19.55px/row (fixed point x100)
+    static constexpr int SLOT_ROW0 = 10, SLOT_PITCH_X100 = 1955;
+    static constexpr int CONF_PX = 200, CONF_PY = 150, CONF_BW = 100,
+                         CONF_BH = 24, CONF_BY = 292;
+    // slot list cache (refreshed when the list opens)
+    struct SlotInfo {
+        bool exists = false;
+        std::u32string line;      // name + date, or 「データがありません」
+    };
+    SlotInfo slot_cache[SLOT_N];
+
+    void refresh_slot_cache() {
+        for (int i = 0; i < SLOT_N; i++) {
+            slot_cache[i] = SlotInfo{};
+            char path[64];
+            std::snprintf(path, sizeof path, "GAME%d.sav", i + 1);
+            SavFile g;
+            if (!g.load(sav_path(path))) continue;
+            slot_cache[i].exists = true;
+            std::u32string name1 = cp932_to_utf32(g.get_str("G_NAME1"));
+            std::u32string name2 = cp932_to_utf32(g.get_str("G_NAME2"));
+            int32_t t = g.get_int("G_TIME", 0);
+            char dbuf[40];
+            time_t tt = (time_t)t;
+            struct tm* tmv = localtime(&tt);
+            // the original prints tm_year raw (98 on a 1998 machine); we
+            // print the real year — a deliberate port fix
+            if (tmv)
+                std::snprintf(dbuf, sizeof dbuf, " %04d/%02d/%02d %02d:%02d",
+                              tmv->tm_year + 1900, tmv->tm_mon + 1,
+                              tmv->tm_mday, tmv->tm_hour, tmv->tm_min);
+            else
+                std::snprintf(dbuf, sizeof dbuf, " ----/--/-- --:--");
+            slot_cache[i].line = name1 + U" " + name2 + utf8_to_utf32(dbuf);
+        }
+    }
+
+    std::string sav_dir() const { return game_dir + "/System"; }
+    std::string sav_path(const char* name) const {
+        return sav_dir() + "/" + name;
+    }
+    void ensure_sav_dir() const {
+        // the original expects ./SYSTEM to exist next to the exe; we
+        // create it on demand (first save)
+        mkdir(sav_dir().c_str(), 0755);
+    }
+
+    // build the GAME save from live state (record set of 0x407e80 + the
+    // user's reference save GAME1.sav)
+    void save_game(int slot) {
+        ensure_sav_dir();
+        SavFile g = SavFile::create("FGOS GAME DATA FILE V1.0", 256);
+        g.set_str("G_SCRIPT", interp ? interp->current_file() : "start");
+        g.set_int("G_STEP", interp ? interp->node_index() : 0);
+        g.set_str("G_FGFNAME", "System.fgf");
+        g.set_int("G_GRPINDEX", cur_cg_number);
+        g.set_str("G_GRPNAME", "");
+        g.set_int("G_GRPLASTLOAD", 1);
+        g.set_int("G_CDTRACK", cur_cd_track);
+        g.set_int("G_TIME", (int32_t)time(nullptr));
+        g.set_str("G_NAME1", utf32_to_cp932(interp ? interp->surname : U"？？？"));
+        g.set_str("G_NAME2", utf32_to_cp932(interp ? interp->given_name : U"？？？"));
+        for (int i = 0; i < NVL_MAX_LINES; i++) {
+            char name[16];
+            std::snprintf(name, sizeof name, "G_TEXT%d", i);
+            g.set_str(name, i < (int)nvl.size()
+                               ? utf32_to_cp932(nvl[i].text)
+                               : "");
+        }
+        g.set_int("G_TEXTFIGUR", 0);
+        g.set_int("G_TEXTLINE", (int32_t)nvl.size());
+        // G_FIG/G_LIN are internal text-window counters of the original
+        // (not mirrored here; values from the reference save kept as-is)
+        g.set_int("G_FIG", 8);
+        g.set_int("G_LIN", 0);
+        g.set_int("TOOL", show_toolbar ? 1 : 0);
+        g.set_int("NOVEL", auto_mode ? 1 : 0);
+        char path[64];
+        std::snprintf(path, sizeof path, "GAME%d.sav", slot);
+        if (!g.save(sav_path(path))) {
+            log(std::string("save failed: ") + sav_path(path));
+            return;
+        }
+        log(std::string("saved: ") + path + " (" + interp->current_file() +
+            " node " + std::to_string(interp->node_index()) + ", " +
+            std::to_string(nvl.size()) + " lines)");
+        // The original persists SYSTEM.SAV only at app exit (0x4096b3
+        // case 2); we also snapshot it at save time so a killed process
+        // cannot lose the script variables.
+        persist_system_sav();
+    }
+
+    // restore a GAME save: interpreter position, NVL page, names, CG, BGM
+    bool load_game(int slot) {
+        char path[64];
+        std::snprintf(path, sizeof path, "GAME%d.sav", slot);
+        SavFile g;
+        if (!g.load(sav_path(path))) {
+            log(std::string("load: no save ") + sav_path(path));
+            return false;
+        }
+        std::string script = g.get_str("G_SCRIPT");
+        int node = g.get_int("G_STEP", -1);
+        if (script.empty() || node < 0 || !interp ||
+            !interp->resume(script, node)) {
+            log("load: bad G_SCRIPT/G_STEP in " + std::string(path));
+            return false;
+        }
+        // NVL page (G_TEXT0..12 + G_TEXTLINE)
+        nvl.clear();
+        for (int i = 0; i < NVL_MAX_LINES; i++) {
+            char name[16];
+            std::snprintf(name, sizeof name, "G_TEXT%d", i);
+            std::string raw = g.get_str(name);
+            if (raw.empty()) continue;
+            NvlLine l;
+            l.text = cp932_to_utf32(raw);
+            nvl.push_back(l);
+        }
+        text_hidden = false;
+        // names (the original mirrors them back into script vars C/D)
+        interp->surname = cp932_to_utf32(g.get_str("G_NAME1"));
+        interp->given_name = cp932_to_utf32(g.get_str("G_NAME2"));
+        interp->var_set("c", utf32_to_utf8(interp->surname));
+        interp->var_set("d", utf32_to_utf8(interp->given_name));
+        // CG: the loader hardcodes event.fgf + group index (0x408402)
+        cur_cg_number = g.get_int("G_GRPINDEX", -1);
+        if (cur_cg_number >= 0) {
+            load_cg(cur_cg_number);
+            show_cg(1);   // the original resumes through the GI-1 fade
+        } else {
+            clear_cg();
+        }
+        // BGM
+        cur_cd_track = g.get_int("G_CDTRACK", 0);
+        if (cfg_sound) bgm_play(cur_cd_track, true);
+        // window options
+        show_toolbar = g.get_int("TOOL", 1) != 0 && interp->dialect() != Dialect::CC;
+        auto_mode = g.get_int("NOVEL", 0) != 0;
+        log("loaded: " + std::string(path) + " -> " + script + " node " +
+            std::to_string(node) + " (" + std::to_string(nvl.size()) +
+            " page lines, CG " + std::to_string(cur_cg_number) + ")");
+        return true;
+    }
+
+    // SYSTEM.SAV = the 26 script variables A..Z (persisted across
+    // sessions; the original writes it at app exit). Our variables are
+    // strings; numeric content round-trips as int records.
+    void persist_system_sav() {
+        if (!interp || interp->dialect() != Dialect::FGOS) return;
+        ensure_sav_dir();
+        SavFile s = SavFile::create("FGOS SYSTEM DATA FILE V1.0", 26);
+        for (char c = 'A'; c <= 'Z'; c++) {
+            std::string key(1, c);
+            std::string val = interp->var_get(key, "");
+            if (val.empty()) continue;   // never assigned: unused slot
+            char name[2] = {c, 0};
+            // numeric -> int record, else CP932 string record
+            bool num = !val.empty();
+            for (char d : val)
+                if (d < '0' || d > '9') { num = false; break; }
+            if (num) s.set_int(name, std::atoi(val.c_str()));
+            else s.set_str(name, utf32_to_cp932(utf8_to_utf32(val)));
+        }
+        s.save(sav_path("SYSTEM.SAV"));
+    }
+
+    void restore_system_sav() {
+        SavFile s;
+        if (!s.load(sav_path("SYSTEM.SAV")) || !interp) return;
+        for (const SavVar& v : s.slots()) {
+            if (v.name.size() != 1 || v.type == 0) continue;
+            std::string key = v.name;
+            key[0] = (char)std::tolower((unsigned char)key[0]);
+            if (v.type == 1)
+                interp->var_set(key, std::to_string(v.int_val));
+            else
+                interp->var_set(key, utf32_to_utf8(cp932_to_utf32(v.str_val)));
+            // 'C'/'D' carry the player name (see sav.h)
+            if (v.name == "C" && v.type == 2)
+                interp->surname = cp932_to_utf32(v.str_val);
+            if (v.name == "D" && v.type == 2)
+                interp->given_name = cp932_to_utf32(v.str_val);
+        }
+        log("system: SYSTEM.SAV variables restored (" +
+            std::to_string(s.slots().size()) + " slots)");
+    }
+
     bool show_toolbar = false;             // FGOS dialect only
     bool text_hidden = false;              // btn3 (x): hide the NVL window
     bool auto_mode = false;                // btn2 (<>): auto-advance waits
@@ -182,6 +428,7 @@ struct GameHost : Host {
         std::u32string title;
         std::vector<std::u32string> opts;
         int sel = 0;
+        bool cs_choice = false;               // CS развилка (оригинальный layout)
         bool name_entry = false;              // WM type 6
         std::string input_utf8;
     } sel;
@@ -228,6 +475,7 @@ struct GameHost : Host {
     }
 
     void load_cg(int number) override {
+        cur_cg_number = number;    // G_GRPINDEX (save system)
         char name[16];
         std::snprintf(name, sizeof name, "%03d.bmp", number);
         const FGFEntry* e = event_fgf.find(name);
@@ -245,6 +493,53 @@ struct GameHost : Host {
     }
     void clear_cg() override {
         if (bg) { SDL_FreeSurface(bg); bg = nullptr; }
+        cg_fade_active = false;      // a reset kills any running transition
+        nvl_dim_latch = false;       // scene reset: the scrim goes with it
+    }
+
+    // ---- GI fade-in (reverse of Fgos.exe 0x401f90/0x402170) ----
+    // State 6: SetTimer(hwnd, 0, 3ms, NULL) — WM_TIMER coalesces to ~50ms
+    // on Win9x (calibrated by the click-indicator blink: toggle every 10
+    // ticks = 500ms, 0x40e97e/0x40e9a8). Each of the 15 ticks lifts every
+    // channel of every pixel by +16, clamped at the target color; the
+    // start state is target&15 (8-bit palette path) / zeroed buffer
+    // (24-bit path) — visually "develops" from black, dark colors settle
+    // first. The window is input-disabled for the duration (state 6 ->
+    // EnableWindow(hwnd,0), restored at state 9) — but the script itself
+    // does NOT pause: 0x410770 returns at once, the executor steps into
+    // the first text wait, and the wait turns interactive only after the
+    // 15th tick (state 9).
+    static const int FADE_TICKS = 15;
+    static const int FADE_TICK_MS = 50;
+    Uint32 cg_fade_start = 0;
+    bool cg_fade_active = false;
+    bool nvl_dim_latch = false;      // scrim held across the fade window
+
+    bool show_cg(int mode) override {
+        if (mode != 1 || !bg || headless) return false;   // 0 = instant
+        cg_fade_active = true;
+        cg_fade_start = SDL_GetTicks();
+        nvl_dim_latch = true;
+        return true;
+    }
+
+    // display value at tick t: min(target, (target&15) + 16*t)
+    void apply_cg_fade() {
+        int tick = (int)(SDL_GetTicks() - cg_fade_start) / FADE_TICK_MS;
+        if (tick >= FADE_TICKS) { cg_fade_active = false; return; }
+        SDL_LockSurface(frame);
+        Uint32* px = (Uint32*)frame->pixels;
+        int n = frame->w * frame->h;
+        Uint32 lift = 16u * (Uint32)tick;
+        for (int i = 0; i < n; i++) {
+            Uint32 p = px[i];
+            Uint32 r = (p >> 16) & 0xFF, g = (p >> 8) & 0xFF, b = p & 0xFF;
+            r = std::min(r, (r & 0xFu) + lift);
+            g = std::min(g, (g & 0xFu) + lift);
+            b = std::min(b, (b & 0xFu) + lift);
+            px[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+        SDL_UnlockSurface(frame);
     }
 
     // ---------------- Host: audio ----------------
@@ -256,7 +551,9 @@ struct GameHost : Host {
         // silence, audibly stopping the previous BGM — so 0 and 1 both mean
         // stop here. Tracks 2..17 are CD-DA audio; they live in
         // <gamedir>/CDDA/ as trackNN.wav extracted from the original disc.
-        if (n <= 1) { audio.stop_bgm(); return; }
+        if (n <= 1) { audio.stop_bgm(); cur_cd_track = 0; return; }
+        cur_cd_track = n;      // G_CDTRACK (save system)
+        if (!cfg_sound) return;   // sound OFF: remember the track, stay quiet
         char name[32];
         std::snprintf(name, sizeof name, "track%02d.wav", n);
         std::string p = cdda_dir.find(name);
@@ -271,7 +568,7 @@ struct GameHost : Host {
     }
     void bgm_stop() override { audio.stop_bgm(); }
     void se_play(int n) override {
-        if (n < 0) return;
+        if (n < 0 || !cfg_sound) return;
         std::string p = sound_dir.find(Audio::wav_name(n));
         if (p.empty()) { log("se missing: " + Audio::wav_name(n)); return; }
         audio.play_se(p);
@@ -337,6 +634,21 @@ struct GameHost : Host {
     // ---------------- Host: interaction ----------------
     int show_menu(const std::u32string& title, int type) override {
         if (type == 6) return name_entry();
+        if (type == 9 || type == 11) {
+            // start.psf :MAIN after the name entry: WM 9 creates the script
+            // (NVL) window, WM 11 the CToolbarWindow (factory 0x409e12, ctors
+            // 0x40df10 / 0x412a90). Window creation, not a selector: the
+            // original returns immediately ($A is only stored into
+            // $NOVEL/$TOOL and fed back to the AW no-op). Showing a menu
+            // here blocked the 決定 → new-game flow.
+            if (type == 11) {
+                show_toolbar = true;
+            } else {
+                nvl.clear();          // fresh script window
+                text_hidden = false;
+            }
+            return 1;
+        }
         if (type == 10) {
             // Main menu = window type 10 (ctor 0x4047f0): sf-003 background
             // + six 160x24 button cells from sf-004 at (240, 256+i*24).
@@ -409,7 +721,8 @@ struct GameHost : Host {
             }
         }
         // generic selector (window style etc.) — option texts live in
-        // system.fgf bitmaps in the original; skeleton shows numbered options.
+        // system.fgf bitmaps in the original; the fallback shows numbered
+        // placeholder options until those windows are reversed.
         sel.active = true;
         sel.title = title;
         sel.opts = { utf8_to_utf32("オプション１"), utf8_to_utf32("オプション２") };
@@ -421,13 +734,26 @@ struct GameHost : Host {
 
     int show_choice(const std::u32string& q, const std::vector<std::u32string>& opts) override {
         if (opts.empty()) return 1;
+        // 0x40fd20: opening the choice window CLEARS the text window first
+        // (0x40fa00: buffer zeroed, line count and cursor reset) — no
+        // leftover lines and no CLICK indicator on the choice screen (the
+        // PC reference shows none).
+        nvl.clear();
+        waiting_click = false;
         sel.active = true;
+        sel.cs_choice = true;
         sel.title = q;
         sel.opts = opts;
-        sel.sel = 0;
+        sel.sel = -1;   // original: gfx+0xd28 = -1 — no highlight until input
+        if (getenv("FGOS_DEBUG_UI") && !opts.empty()) {
+            fprintf(stderr, "[dbg] CS q='%ls' opt0 cells:", sel.title.c_str());
+            for (char32_t c : opts[0]) fprintf(stderr, " %04X", (unsigned)c);
+            fprintf(stderr, " (n=%zu)\n", opts[0].size());
+        }
         if (!headless && !shot_dir.empty() && shots < 40) screenshot("choice");
         int r = run_selector();
         sel.active = false;
+        sel.cs_choice = false;
         return r;
     }
 
@@ -512,16 +838,61 @@ struct GameHost : Host {
     void compose_frame() {
         SDL_FillRect(frame, nullptr, SDL_MapRGBA(frame->format, 0, 0, 0, 255));
         if (bg) {
-            SDL_Rect dst{0, 0, W, H};
-            SDL_BlitScaled(bg, nullptr, frame, &dst);
+            // CG at NATIVE size, 1:1, centered in the 640x456 drawing area
+            // (the exe has no StretchBlt anywhere — CBmp::CopyBits 0x4042e0
+            // is a rep-movsd 1:1 copier; the 1998 reference shows CG 200
+            // 640x394 at y=31 with black letterbox bands above and below;
+            // the layer→screen blit is 640x456, toolbar at y=456)
+            SDL_Rect dst{(W - bg->w) / 2, (456 - bg->h) / 2, bg->w, bg->h};
+            SDL_BlitSurface(bg, nullptr, frame, &dst);
         }
+        // NVL dim — reverse of Fgos.exe 0x4027f0(level): per channel
+        // v -> max(0, v - 16*level). The scene runs at level 4 (=64,
+        // "push 0x4" at 0x40e9ea / 0x40eca0 / 0x4027b8): a SUBTRACTIVE
+        // crush, not an alpha scrim — dark tones clip to pure black, the
+        // CG's warm midtones survive (the 1998 reference measures raw-64
+        // exactly across the range). The x0.615-toward-(0,0,9) dim seen in
+        // VNDB captures belongs to the Plus 2000 release, a different
+        // render path. Text glyphs (palette 246+) and the toolbar child
+        // window are outside the 236-entry dim loop and stay bright.
+        // nvl_dim_latch (set by show_cg mode 1) keeps the dim continuous
+        // across the fade and the gap after TP; GO resets it with the scene.
+        bool nvl_scrim = (!nvl.empty() || nvl_dim_latch) && !text_hidden;
+        if (nvl_scrim) dim_sub(NVL_DIM_SUB);
+        // GI-1 fade-in transforms the CG+dim composite only: text glyphs
+        // stay bright (the original's fade touches palette entries 0..235,
+        // the static text colors 246+ are untouched) and the toolbar is a
+        // separate child window in the original, drawn after. The fade
+        // develops toward the DIMMED targets (the palette it syncs was
+        // already dimmed by 0x4027f0 before the transition ticker runs).
+        if (cg_fade_active) apply_cg_fade();
         if (!nvl.empty() && !text_hidden) draw_nvl();
         if (sel.active) draw_selector();
+        if (overlay != Ov::None) draw_overlay();
         // No toolbar over the main menu / system screens: the original title
         // capture has none (the toolbar setting is chosen by WM 11 *after*
         // the menu).
         if (show_toolbar && !sprite_menu && !sys_screen && !name_ui)
             draw_toolbar();   // topmost, like the child window
+    }
+
+    // BMP entry -> ARGB surface (shared by every sprite loader here)
+    SDL_Surface* bmp_to_surface(FGFArchive& arc, const FGFEntry* e,
+                                bool key_white) {
+        if (!e) return nullptr;
+        std::vector<uint8_t> data = arc.read(*e);
+        BmpImage img;
+        if (!img.load(data.data(), data.size())) return nullptr;
+        SDL_Surface* s = SDL_CreateRGBSurfaceWithFormat(
+            0, img.width(), img.height(), 32, SDL_PIXELFORMAT_ARGB8888);
+        if (!s) return nullptr;
+        SDL_LockSurface(s);
+        std::memcpy(s->pixels, img.rgba.data(),
+                    (size_t)img.width() * img.height() * 4);
+        SDL_UnlockSurface(s);
+        if (key_white)
+            SDL_SetColorKey(s, SDL_TRUE, SDL_MapRGB(s->format, 255, 255, 255));
+        return s;
     }
 
     // load sf-001/sf-002 ("CLICK" banners) from system.fgf, green (0,128,0)
@@ -603,6 +974,56 @@ struct GameHost : Host {
         spr_ne_kb_red = load_bmp(system_fgf.find("sf-027.bmp"), false);
         if (spr_ne_bg && spr_ne_btn && spr_ne_kb)
             log("ui: name entry sf-007..012/027 loaded");
+        // context menu (right-click while reading): sf-022 panel (labels
+        // baked in); slot lists sf-025 (save) / sf-026 (load) with the
+        // 「ファイル 1..10」 labels baked in; sf-021 sphere bullet strip
+        spr_ctx_menu = load_bmp(system_fgf.find("sf-022.bmp"), false);
+        spr_slots[0] = load_bmp(system_fgf.find("sf-025.bmp"), false);
+        spr_slots[1] = load_bmp(system_fgf.find("sf-026.bmp"), false);
+        if (const FGFEntry* e = system_fgf.find("sf-021.bmp")) {
+            SDL_Surface* strip = load_bmp(e, true);
+            if (strip && strip->w >= 48) {
+                SDL_Rect cut{0, 0, 48, 30};
+                spr_sphere = SDL_CreateRGBSurfaceWithFormat(
+                    0, 48, 30, 32, SDL_PIXELFORMAT_ARGB8888);
+                if (spr_sphere) {
+                    SDL_SetColorKey(spr_sphere, SDL_TRUE,
+                                    SDL_MapRGB(spr_sphere->format, 255, 255, 255));
+                    SDL_BlitSurface(strip, &cut, spr_sphere, nullptr);
+                }
+                SDL_FreeSurface(strip);
+            }
+        }
+        if (spr_ctx_menu && spr_slots[0])
+            log("ui: context menu sf-022 + slot panels sf-025/026 loaded");
+    }
+
+    // save/load/quit confirmation panels (called once the archives are
+    // open — see main())
+    void load_confirm_sprites() {
+        struct { FGFArchive* arc; const char* panel, *yes, *yes_hi,
+                 *no, *no_hi; } conf[3] = {
+            {&save_fgf, "svf-001.bmp", "svf-002.bmp", "svf-003.bmp",
+             "svf-004.bmp", "svf-005.bmp"},
+            {&load_fgf, "lf-001.bmp", "lf-002.bmp", "lf-003.bmp",
+             "lf-004.bmp", "lf-005.bmp"},
+            {&quit_fgf, "qf-001.bmp", "qf-002.bmp", "qf-003.bmp",
+             "qf-004.bmp", "qf-005.bmp"},
+        };
+        int panels = 0;
+        for (int i = 0; i < 3; i++) {
+            FGFArchive& a = *conf[i].arc;
+            if (!a.entries().empty()) {
+                spr_confirm[i] = bmp_to_surface(a, a.find(conf[i].panel), false);
+                spr_btn_yes[0] = bmp_to_surface(a, a.find(conf[i].yes), false);
+                spr_btn_yes[1] = bmp_to_surface(a, a.find(conf[i].yes_hi), false);
+                spr_btn_no[0] = bmp_to_surface(a, a.find(conf[i].no), false);
+                spr_btn_no[1] = bmp_to_surface(a, a.find(conf[i].no_hi), false);
+                if (spr_confirm[i]) panels++;
+            }
+        }
+        if (panels) log("ui: save/load/quit confirm panels loaded (" +
+                        std::to_string(panels) + "/3)");
     }
 
     void blit_glyph(Font& f, const Font::Glyph& g, int px, int py,
@@ -654,6 +1075,26 @@ struct GameHost : Host {
         SDL_FreeSurface(tmp);
     }
 
+    // NVL dim, reverse of Fgos.exe 0x4027f0(level) — the truecolor loop at
+    // 0x402970: per channel, v < 16*level -> 0, else v - 16*level (the
+    // code adds byte(240*level), i.e. subtracts 16*level mod 256). The
+    // palette variant at 0x402859 walks the 236 game entries; entries 236+
+    // (text colors, toolbar) are never dimmed.
+    void dim_sub(int amount) {
+        SDL_LockSurface(frame);
+        Uint32* px = (Uint32*)frame->pixels;
+        int n = frame->w * frame->h;
+        for (int i = 0; i < n; i++) {
+            Uint32 p = px[i];
+            Uint32 r = (p >> 16) & 0xFF, g = (p >> 8) & 0xFF, b = p & 0xFF;
+            r = r > (Uint32)amount ? r - (Uint32)amount : 0;
+            g = g > (Uint32)amount ? g - (Uint32)amount : 0;
+            b = b > (Uint32)amount ? b - (Uint32)amount : 0;
+            px[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+        SDL_UnlockSurface(frame);
+    }
+
     void draw_text_outlined(int x, int y, const std::u32string& s, uint32_t color) {
         // 1px dark outline (4 passes) + fill — the PC reference text is white
         // with a thin dark border so it stays readable on bright CGs
@@ -662,6 +1103,16 @@ struct GameHost : Host {
             for (int dx = -1; dx <= 1; dx++)
                 if (dx || dy) draw_text_raw(x + dx, y + dy, s, dark);
         draw_text_raw(x, y, s, color);
+    }
+
+    // same, for a caller-chosen font (save-slot data over the panel texture)
+    void draw_text_outlined(Font& f, int x, int y, const std::u32string& s,
+                            uint32_t color) {
+        uint32_t dark = SDL_MapRGBA(frame->format, 16, 16, 24, 255);
+        for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++)
+                if (dx || dy) draw_text(f, x + dx, y + dy, s, dark);
+        draw_text(f, x, y, s, color);
     }
 
     void draw_text_raw(int x, int y, const std::u32string& s, uint32_t color) {
@@ -674,9 +1125,10 @@ struct GameHost : Host {
     }
 
     void draw_nvl() {
-        // full-screen dim (the original dims the CG ~40% toward near-black
-        // while the NVL window holds text)
-        fill_rect_alpha({0, 0, W, H}, SDL_MapRGBA(frame->format, 0, 0, 10, NVL_DIM_ALPHA));
+        // text + wait indicator; the NVL scrim itself is drawn in
+        // compose_frame (it must cover the fade window before the first
+        // line too — the canonical first-scene frame shows the dim with
+        // no text yet)
         uint32_t white = SDL_MapRGBA(frame->format, 255, 255, 255, 255);
         int pitch = font.line_height();
         int last_pen_x = -1, last_line_y = 0;
@@ -789,6 +1241,19 @@ struct GameHost : Host {
                 SDL_Rect dst{SB_X, SB_Y, SB_W, SB_H};
                 SDL_BlitSurface(spr_sys_btn[i], &src, frame, &dst);
             }
+            if (sys_screen == 13) {
+                // config screen live values — our own status line (the
+                // sf-017 selection markers are not reversed yet); keys:
+                // F fullscreen, 1-4 message speed, M sound
+                const char* speed[4] = {"遅い", "標準", "速い", "ウェイト無し"};
+                std::u32string line =
+                    utf8_to_utf32("画面: ") +
+                    (cfg_fullscreen ? U"フルスクリーン" : U"ウィンドウ") +
+                    U"  [F]   速度: " + utf8_to_utf32(speed[cfg_speed]) +
+                    U"  [1-4]   音: " + (cfg_sound ? U"ON" : U"OFF") + U"  [M]";
+                uint32_t white = SDL_MapRGBA(frame->format, 255, 255, 255, 255);
+                draw_text_outlined(40, 440, line, white);
+            }
             return;
         }
         if (name_ui) {
@@ -832,7 +1297,7 @@ struct GameHost : Host {
                              30};
                 SDL_BlitSurface(s, &src, frame, &dst);
             }
-            // name text: one bold 20px glyph per widget cell (reference:
+            // name text: one crisp 20px glyph per widget cell (reference:
             // fixed cells at x 155/298, ink y 70..86) + blinking cursor
             uint32_t white = SDL_MapRGBA(frame->format, 255, 255, 255, 255);
             uint32_t yellow = SDL_MapRGBA(frame->format, 255, 220, 60, 255);
@@ -859,6 +1324,30 @@ struct GameHost : Host {
                 draw_text(font_cand, cx, cy, t,
                           i == ne_hover_cand ? yellow : white);
             }
+            return;
+        }
+        if (sel.cs_choice) {
+            // CS choice screen, reverse of 0x40fd20 + the PC reference
+            // capture: the question is TEXT LINE 1 of the cleared text
+            // window and the options are lines 2..n — drawn verbatim with
+            // their 　《…》 brackets and author padding (the padding aligns
+            // the closing brackets in a column). No scrim over the CG
+            // (O0.psf shows CG 238 — a black frame with the baked-in
+            // 'several alternatives' label at the bottom right, faded in
+            // by GI 1 while the choice is already up). No highlight until
+            // input: the original starts with gfx+0xd28 = -1 and the
+            // reference shows both option lines identical gray-white.
+            // Layout measured on the reference (capture ×1.98): question
+            // ink x 19 → origin 16 (the text margin; S1 lines carry a
+            // leading 　 that pushes their ink to ~41); option ink x 53 →
+            // origin 16 + the token's leading fullwidth space = 40;
+            // baselines 34 / 66 / 96 (30px pitch).
+            uint32_t white = SDL_MapRGBA(frame->format, 255, 255, 255, 255);
+            uint32_t yellow = SDL_MapRGBA(frame->format, 255, 220, 60, 255);
+            if (!sel.title.empty()) draw_text(16, 34, sel.title, white);
+            for (size_t i = 0; i < sel.opts.size(); i++)
+                draw_text(16, 66 + (int)i * 30, sel.opts[i],
+                          (int)i == sel.sel ? yellow : white);
             return;
         }
         fill_rect_alpha({0, 0, W, H}, SDL_MapRGBA(frame->format, 0, 0, 0, 120));
@@ -904,6 +1393,224 @@ struct GameHost : Host {
         }
     }
 
+    // ---------------- save-system overlays (right-click menu) ---------------
+    void draw_overlay() {
+        if (overlay == Ov::None) return;
+        fill_rect_alpha({0, 0, W, H}, 0xA0000000);   // scene behind dialogs
+        if (overlay == Ov::Ctx && spr_ctx_menu) {
+            // one 100x160 column of the sf-022 sheet; the selected row
+            // comes from the red-purple col1 (see CTX constants)
+            SDL_Rect src{0, 0, CTX_W, CTX_H};
+            SDL_Rect d{CTX_X, CTX_Y, CTX_W, CTX_H};
+            SDL_BlitSurface(spr_ctx_menu, &src, frame, &d);
+            if (ov_sel >= 0) {
+                SDL_Rect hsrc{CTX_W, ov_sel * CTX_ROW_H, CTX_W, CTX_ROW_H};
+                SDL_Rect hdst{CTX_X, CTX_Y + ov_sel * CTX_ROW_H, CTX_W,
+                              CTX_ROW_H};
+                SDL_BlitSurface(spr_ctx_menu, &hsrc, frame, &hdst);
+            }
+        } else if (overlay == Ov::SlotList) {
+            SDL_Surface* p = spr_slots[ov_slot_mode - 1];
+            if (p) {
+                SDL_Rect d{SLOT_PX, SLOT_PY, p->w, p->h};
+                SDL_BlitSurface(p, nullptr, frame, &d);
+                uint32_t white = SDL_MapRGBA(frame->format, 255, 255, 255, 255);
+                uint32_t gray = SDL_MapRGBA(frame->format, 205, 205, 205, 255);
+                for (int i = 0; i < SLOT_N; i++) {
+                    // row top; draw_text takes a BASELINE (glyphs rise
+                    // from it — blit_glyph draws at py+g.y0), so ink lands
+                    // at y..y+14 like the baked ファイル N labels
+                    int y = SLOT_PY + SLOT_ROW0 + (i * SLOT_PITCH_X100) / 100;
+                    if (i == ov_sel)
+                        fill_rect_alpha({SLOT_PX + 4, y - 2, p->w - 8,
+                                         SLOT_PITCH_X100 / 100 + 4}, 0x50FFD070);
+                    const SlotInfo& s = slot_cache[i];
+                    // outlined: the panel is a busy cloud texture — plain
+                    // white glyphs drown in it
+                    if (!s.exists) {
+                        draw_text_outlined(font_slot, SLOT_PX + 128, y + 17,
+                                           U"｜データがありません｜", gray);
+                    } else {
+                        draw_text_outlined(font_slot, SLOT_PX + 128, y + 17,
+                                           s.line, white);
+                    }
+                }
+            }
+        } else if (overlay == Ov::Confirm && spr_confirm[confirm_kind]) {
+            SDL_Surface* p = spr_confirm[confirm_kind];
+            SDL_Rect d{CONF_PX, CONF_PY, p->w, p->h};
+            SDL_BlitSurface(p, nullptr, frame, &d);
+            if (spr_btn_yes[0] && spr_btn_no[0]) {
+                SDL_Rect dy{CONF_PX + 10, CONF_BY, CONF_BW, CONF_BH};
+                SDL_Rect dn{CONF_PX + 130, CONF_BY, CONF_BW, CONF_BH};
+                SDL_BlitSurface(spr_btn_yes[confirm_on_yes ? 1 : 0],
+                                nullptr, frame, &dy);
+                SDL_BlitSurface(spr_btn_no[confirm_on_yes ? 0 : 1],
+                                nullptr, frame, &dn);
+            }
+        }
+    }
+
+    int slot_row_at(int x, int y) const {
+        SDL_Surface* p = spr_slots[ov_slot_mode - 1];
+        if (!p) return -1;
+        if (x < SLOT_PX || x >= SLOT_PX + p->w || y < SLOT_PY ||
+            y >= SLOT_PY + p->h)
+            return -1;
+        int r = (y - SLOT_PY - SLOT_ROW0) * 100 / SLOT_PITCH_X100;
+        return (r >= 0 && r < SLOT_N) ? r : -1;
+    }
+
+    // one event while an overlay is up; may perform the pending action.
+    void handle_overlay_event(const SDL_Event& e) {
+        auto ctx_row = [&](int x, int y) -> int {
+            if (x < CTX_X || x >= CTX_X + CTX_W || y < CTX_Y ||
+                y >= CTX_Y + CTX_H)
+                return -1;
+            return (y - CTX_Y) / CTX_ROW_H;
+        };
+        if (overlay == Ov::Ctx) {
+            if (e.type == SDL_MOUSEMOTION)
+                ov_sel = ctx_row(e.motion.x, e.motion.y);
+            if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1)
+                ov_sel = ctx_row(e.button.x, e.button.y);
+            if (e.type == SDL_MOUSEBUTTONUP && e.button.button == 1 &&
+                ov_sel >= 0 && ctx_row(e.button.x, e.button.y) == ov_sel) {
+                int item = ov_sel;
+                overlay = Ov::None;
+                switch (item) {
+                case 0: case 1: case 2: case 3:   // スクリーン/メッセージ/効果音/BGM
+                    // the config screen (window type 13, sf-017) — same
+                    // screen the title menu opens
+                    sys_screen = 13;
+                    sel.active = true;
+                    sel.title.clear();
+                    run_selector();
+                    sys_screen = 0;
+                    sel.active = false;
+                    break;
+                case 4:                          // セーブ
+                    ov_slot_mode = 1;
+                    refresh_slot_cache();
+                    overlay = Ov::SlotList;
+                    ov_sel = -1;
+                    break;
+                case 5:                          // ロード
+                    ov_slot_mode = 2;
+                    refresh_slot_cache();
+                    overlay = Ov::SlotList;
+                    ov_sel = -1;
+                    break;
+                case 6: {                        // ヘルプ (type 15)
+                    sys_screen = 15;
+                    sel.active = true;
+                    sel.title.clear();
+                    run_selector();
+                    sys_screen = 0;
+                    sel.active = false;
+                    break;
+                }
+                case 7:                          // 終了 -> quit confirm
+                    confirm_kind = 2;
+                    confirm_slot = 0;
+                    confirm_on_yes = false;
+                    overlay = Ov::Confirm;
+                    break;
+                }
+            }
+            if (e.type == SDL_KEYDOWN) {
+                SDL_Keysym k = e.key.keysym;
+                if (k.sym == SDLK_UP) ov_sel = ov_sel < 0 ? CTX_N - 1 : (ov_sel + CTX_N - 1) % CTX_N;
+                if (k.sym == SDLK_DOWN) ov_sel = ov_sel < 0 ? 0 : (ov_sel + 1) % CTX_N;
+                if ((k.sym == SDLK_RETURN || k.sym == SDLK_KP_ENTER ||
+                     k.sym == SDLK_SPACE) && ov_sel >= 0) {
+                    SDL_Event fake;
+                    std::memset(&fake, 0, sizeof fake);
+                    fake.type = SDL_MOUSEBUTTONUP;
+                    fake.button.button = 1;
+                    handle_overlay_event(fake);
+                }
+                if (k.sym == SDLK_ESCAPE) overlay = Ov::None;
+            }
+            if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 3)
+                overlay = Ov::None;   // right click closes
+            return;
+        }
+        if (overlay == Ov::SlotList) {
+            if (e.type == SDL_MOUSEMOTION) ov_sel = slot_row_at(e.motion.x, e.motion.y);
+            if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1)
+                ov_sel = slot_row_at(e.button.x, e.button.y);
+            if (e.type == SDL_MOUSEBUTTONUP && e.button.button == 1 &&
+                ov_sel >= 0 && slot_row_at(e.button.x, e.button.y) == ov_sel) {
+                confirm_kind = ov_slot_mode - 1;   // 0 save / 1 load
+                confirm_slot = ov_sel + 1;
+                confirm_on_yes = false;
+                overlay = Ov::Confirm;
+            }
+            if (e.type == SDL_KEYDOWN) {
+                SDL_Keysym k = e.key.keysym;
+                if (k.sym == SDLK_UP) ov_sel = ov_sel < 0 ? SLOT_N - 1 : (ov_sel + SLOT_N - 1) % SLOT_N;
+                if (k.sym == SDLK_DOWN) ov_sel = ov_sel < 0 ? 0 : (ov_sel + 1) % SLOT_N;
+                if ((k.sym == SDLK_RETURN || k.sym == SDLK_KP_ENTER ||
+                     k.sym == SDLK_SPACE) && ov_sel >= 0) {
+                    SDL_Event fake;
+                    std::memset(&fake, 0, sizeof fake);
+                    fake.type = SDL_MOUSEBUTTONUP;
+                    fake.button.button = 1;
+                    handle_overlay_event(fake);
+                }
+                if (k.sym == SDLK_ESCAPE) overlay = Ov::None;
+            }
+            if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 3)
+                overlay = Ov::None;
+            return;
+        }
+        if (overlay == Ov::Confirm) {
+            auto on_yes = [&](int x, int y) -> bool {
+                return x >= CONF_PX + 10 && x < CONF_PX + 10 + CONF_BW &&
+                       y >= CONF_BY && y < CONF_BY + CONF_BH;
+            };
+            if (e.type == SDL_MOUSEMOTION) confirm_on_yes = on_yes(e.motion.x, e.motion.y);
+            if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1)
+                confirm_on_yes = on_yes(e.button.x, e.button.y);
+            if (e.type == SDL_MOUSEBUTTONUP && e.button.button == 1) {
+                bool yes = confirm_on_yes;
+                bool inside = on_yes(e.button.x, e.button.y) ||
+                              (e.button.x >= CONF_PX + 130 &&
+                               e.button.x < CONF_PX + 130 + CONF_BW &&
+                               e.button.y >= CONF_BY &&
+                               e.button.y < CONF_BY + CONF_BH);
+                if (inside) {
+                    overlay = Ov::None;
+                    if (yes) {
+                        if (confirm_kind == 0) save_game(confirm_slot);
+                        else if (confirm_kind == 1) just_loaded = load_game(confirm_slot);
+                        else quit_requested = true;
+                    }
+                } else {
+                    confirm_on_yes = false;
+                }
+            }
+            if (e.type == SDL_KEYDOWN) {
+                SDL_Keysym k = e.key.keysym;
+                if (k.sym == SDLK_LEFT || k.sym == SDLK_RIGHT)
+                    confirm_on_yes = !confirm_on_yes;
+                if (k.sym == SDLK_RETURN || k.sym == SDLK_KP_ENTER ||
+                    k.sym == SDLK_SPACE) {
+                    bool yes = confirm_on_yes;
+                    overlay = Ov::None;
+                    if (yes) {
+                        if (confirm_kind == 0) save_game(confirm_slot);
+                        else if (confirm_kind == 1) just_loaded = load_game(confirm_slot);
+                        else quit_requested = true;
+                    }
+                }
+                if (k.sym == SDLK_ESCAPE) overlay = Ov::None;
+            }
+            return;
+        }
+    }
+
     void screenshot(const std::string& tag) {
         if (shot_dir.empty()) return;
         compose_frame();  // make sure the frame reflects current state
@@ -915,12 +1622,21 @@ struct GameHost : Host {
 
     // ---------------- selector event loop (blocks until chosen) ------------
     int run_selector() {
-        if (headless) return sprite_menu ? 1 : sel.sel + 1;
+        if (headless) return sprite_menu ? 1 : (sel.sel >= 0 ? sel.sel + 1 : 1);
+        Uint32 t0 = SDL_GetTicks();
+        bool late_shot = false;
         for (;;) {
             present();
+            // debug hook: a second frame ~1s in (post-fade, like the
+            // reference captures) when --screenshot-dir is active
+            if (!late_shot && !shot_dir.empty() && SDL_GetTicks() - t0 > 1000) {
+                late_shot = true;
+                screenshot("choice_late");
+            }
             SDL_Event e;
             while (SDL_PollEvent(&e)) {
-                if (e.type == SDL_QUIT) return sprite_menu ? MM_N : sel.sel + 1;
+                if (e.type == SDL_QUIT)
+                    return sprite_menu ? MM_N : (sel.sel >= 0 ? sel.sel + 1 : 1);
                 if (e.type == SDL_KEYDOWN && sprite_menu) {
                     // image menu: cycle the six hit rects, Enter picks
                     // (mouse-only in the original; keys are a port convenience)
@@ -948,9 +1664,10 @@ struct GameHost : Host {
                         }
                         continue;
                     }
-                    if (k.sym == SDLK_UP) { sel.sel = (sel.sel + (int)sel.opts.size() - 1) % (int)sel.opts.size(); }
-                    else if (k.sym == SDLK_DOWN) { sel.sel = (sel.sel + 1) % (int)sel.opts.size(); }
-                    else if (k.sym == SDLK_RETURN || k.sym == SDLK_KP_ENTER || k.sym == SDLK_SPACE)
+                    if (k.sym == SDLK_UP) { sel.sel = sel.sel < 0 ? 0 : (sel.sel + (int)sel.opts.size() - 1) % (int)sel.opts.size(); }
+                    else if (k.sym == SDLK_DOWN) { sel.sel = sel.sel < 0 ? 0 : (sel.sel + 1) % (int)sel.opts.size(); }
+                    else if ((k.sym == SDLK_RETURN || k.sym == SDLK_KP_ENTER ||
+                              k.sym == SDLK_SPACE) && sel.sel >= 0)
                         return sel.sel + 1;
                     else if (k.sym == SDLK_ESCAPE) return sel.opts.size(); // last = quit-ish
                 }
@@ -1003,8 +1720,26 @@ struct GameHost : Host {
                     if (was_on) return 1;
                 }
                 if (e.type == SDL_KEYDOWN && sys_screen) {
-                    // system screens: ESC closes, no other key actions
-                    if (e.key.keysym.sym == SDLK_ESCAPE) return 1;
+                    // system screens: ESC closes; the config screen also
+                    // takes the settings keys (see draw_selector)
+                    SDL_Keysym k = e.key.keysym;
+                    if (k.sym == SDLK_ESCAPE) return 1;
+                    if (sys_screen == 13) {
+                        if (k.sym == SDLK_f) {
+                            cfg_fullscreen = !cfg_fullscreen;
+                            if (window)
+                                SDL_SetWindowFullscreen(
+                                    window, cfg_fullscreen
+                                                ? SDL_WINDOW_FULLSCREEN_DESKTOP
+                                                : 0);
+                        } else if (k.sym == SDLK_m) {
+                            cfg_sound = !cfg_sound;
+                            if (!cfg_sound) audio.stop_bgm();
+                            else if (cur_cd_track > 1) bgm_play(cur_cd_track, true);
+                        } else if (k.sym >= SDLK_1 && k.sym <= SDLK_4) {
+                            cfg_speed = k.sym - SDLK_1;
+                        }
+                    }
                     continue;
                 }
                 // ---- name entry (CTextWindow): press-style hover like
@@ -1128,14 +1863,31 @@ struct GameHost : Host {
                     }
                     continue;
                 }
-                if (e.type == SDL_MOUSEMOTION && !sel.opts.empty()) {
+                if (e.type == SDL_MOUSEMOTION && !sel.opts.empty() && sel.cs_choice) {
+                    // choice rows: option i occupies y 42+30i .. 72+30i
+                    // (baselines 66+30i, 24px glyphs), x from the margin on
+                    int idx = (e.motion.y - 42) / 30;
+                    sel.sel = (e.motion.y >= 42 && idx >= 0 &&
+                               idx < (int)sel.opts.size() && e.motion.x >= 16 &&
+                               e.motion.x < 624)
+                                  ? idx : -1;
+                }
+                if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1 &&
+                    !sel.opts.empty() && sel.cs_choice) {
+                    int idx = (e.button.y - 42) / 30;
+                    if (e.button.y >= 42 && idx >= 0 && idx < (int)sel.opts.size() &&
+                        e.button.x >= 16 && e.button.x < 624)
+                        return idx + 1;
+                }
+                if (e.type == SDL_MOUSEMOTION && !sel.opts.empty() && !sel.cs_choice) {
                     int line_h = font.line_height() + 12;
                     int my = e.motion.y;
                     int y0 = 120 + font.line_height() * 2;
                     int idx = (my - y0 + line_h - 1) / line_h;
                     if (idx >= 0 && idx < (int)sel.opts.size()) sel.sel = idx;
                 }
-                if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1 && !sel.opts.empty()) {
+                if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1 &&
+                    !sel.opts.empty() && !sel.cs_choice) {
                     int line_h = font.line_height() + 12;
                     int my = e.button.y;
                     int y0 = 120 + font.line_height() * 2;
@@ -1224,6 +1976,8 @@ int main(int argc, char** argv) {
     std::string game_dir = "SadisticMedicine", font_arg, shot_dir, surname_arg, given_arg;
     std::string entry_arg = "start", dialect_arg = "auto", enc_arg = "auto";
     int headless_clicks = 0, scale = 1, delay_ms = 0, menu_choice = 0;
+    int load_slot = 0;
+    bool savetest = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -1239,13 +1993,17 @@ int main(int argc, char** argv) {
         else if (a == "--menu-choice") menu_choice = std::atoi(next().c_str());
         else if (a == "--dialect") dialect_arg = next();   // auto|fgos|cc
         else if (a == "--encoding") enc_arg = next();      // auto|cp932|cp1251
+        else if (a == "--load-slot") load_slot = std::atoi(next().c_str());
+        else if (a == "--savetest") savetest = true;
         else if (a == "--help") {
             std::printf("fgos [--gamedir DIR] [--entry NAME] [--dialect auto|fgos|cc] "
                         "[--encoding auto|cp932|cp1251] [--font TTF] [--headless N] "
                         "[--scale N] [--screenshot-dir DIR] [--surname X] [--given Y] [--delay ms] "
-                        "[--menu-choice 1-6]\n"
+                        "[--menu-choice 1-6] [--load-slot N] [--savetest]\n"
                         "  --menu-choice: headless only — first main-menu pick\n"
-                        "  (2=load 3=omake 4=config 5=help) to smoke-test screens\n");
+                        "  (2=load 3=omake 4=config 5=help) to smoke-test screens\n"
+                        "  --load-slot N: load ./System/GAMEn.sav right after boot\n"
+                        "  --savetest: headless only — save/load roundtrip check\n");
             return 0;
         }
     }
@@ -1275,7 +2033,12 @@ int main(int argc, char** argv) {
                      "fgos: a system JP font (IPA Mincho/Noto CJK), or pass --font TTF / set FGOS_FONT\n");
         return 2;
     }
-    if (!host.font.load(font_path, 23.0f, 30)) {
+    // 24px cells (the original's ＭＳ明朝 metrics: the reference's choice
+    // options span exactly 24 fullwidth cells — 24 cells × 24px = 576,
+    // measured 575±3 on the capture; at 23px the column metrics drift a
+    // full cell over the line) with the 30px line pitch the original's
+    // text window uses (choice lines measured at a 30px pitch).
+    if (!host.font.load(font_path, 24.0f, 30)) {
         std::fprintf(stderr, "fgos: cannot load font %s\n", font_path.c_str());
         return 2;
     }
@@ -1290,7 +2053,7 @@ int main(int argc, char** argv) {
     }
     host.frame = SDL_CreateRGBSurfaceWithFormat(0, W, H, 32, SDL_PIXELFORMAT_ARGB8888);
     if (!host.headless) {
-        host.window = SDL_CreateWindow("FGOS — Sadistic Medicine (skeleton)",
+        host.window = SDL_CreateWindow("FGOS — Sadistic Medicine",
                                        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                        W * scale, H * scale, SDL_WINDOW_RESIZABLE);
         host.renderer = SDL_CreateRenderer(host.window, -1,
@@ -1327,6 +2090,18 @@ int main(int argc, char** argv) {
         host.load_ui_sprites();
     else
         std::printf("fgos: system.fgf not found (no click indicator)\n");
+    // save/load/quit confirm archives (svf-/lf-/qf- sprites)
+    {
+        struct { FGFArchive* arc; const char* name; } conf_arch[3] = {
+            {&host.save_fgf, "save"}, {&host.load_fgf, "load"},
+            {&host.quit_fgf, "quit"}};
+        for (auto& ca : conf_arch) {
+            std::string p16 = game_dir + "/16Bit/" + ca.name + ".fgf";
+            std::string p8 = game_dir + "/8Bit/" + ca.name + ".fgf";
+            ca.arc->open(file_exists(p16) ? p16 : p8);
+        }
+        if (host.save_fgf.entries().size()) host.load_confirm_sprites();
+    }
     host.sound_dir.scan(game_dir + "/Sound");
     host.cdda_dir.scan(game_dir + "/CDDA");
     host.se_dir.scan(game_dir + "/se");   // CC: unpacked se.pd (121 ogg)
@@ -1337,13 +2112,19 @@ int main(int argc, char** argv) {
 
     Interpreter interp(host);
     host.interp = &interp;   // name entry (WM 6) commits &姓&/&名& directly
-    host.font_small.load(font_path, 18.0f, 20, Font::RENDER_BOLD);  // name entry
+    // field glyphs: heavy pixel mincho per the reference (~2.6px strokes —
+    // MS Mincho embedded bitmaps; IPA Mincho needs the low snap threshold
+    // to reach that weight, rast_test4 sweep + vlm_namefont check)
+    host.font_small.load(font_path, 18.0f, 20, Font::RENDER_CRISP, 70);
     {   // candidate table: gothic (the reference uses a sans face there);
         // fall back to the mincho font in crisp mode if no gothic is found
         std::string gothic;
         if (!find_gothic_font(gothic)) gothic = font_path;
         if (!host.font_cand.load(gothic, 18.0f, 20, Font::RENDER_CRISP))
             host.font_cand.load(font_path, 18.0f, 20, Font::RENDER_CRISP);
+        // save-slot data: same face, antialiased
+        if (!host.font_slot.load(gothic, 18.0f, 20, Font::RENDER_AA))
+            host.font_slot.load(font_path, 18.0f, 20, Font::RENDER_AA);
     }
     if (!surname_arg.empty()) interp.surname = utf8_to_utf32(surname_arg);
     if (!given_arg.empty()) interp.given_name = utf8_to_utf32(given_arg);
@@ -1357,9 +2138,40 @@ int main(int argc, char** argv) {
                 interp.current_file().c_str(), enc_arg.c_str());
     host.show_toolbar = interp.dialect() != Dialect::CC;   // FGOS-only UI
 
+    // persistent script variables (SYSTEM.SAV); headless runs stay pure so
+    // the regression is deterministic
+    if (!host.headless) host.restore_system_sav();
+    if (load_slot > 0) host.load_game(load_slot);
+
+    // ---- headless: save/load roundtrip self-check ----
+    if (savetest && host.headless) {
+        // run to the first text wait, save slot 99 (test slot), wipe the
+        // page, load it back and verify the state
+        StepResult r = StepResult::Continue;
+        while (r == StepResult::Continue) r = interp.step();
+        bool ok = r == StepResult::WaitClick;
+        std::string script = interp.current_file();
+        int node = interp.node_index();
+        size_t lines = host.nvl.size();
+        std::u32string first_line =
+            host.nvl.empty() ? std::u32string() : host.nvl[0].text;
+        host.save_game(99);
+        host.nvl.clear();
+        ok = ok && host.load_game(99) && host.nvl.size() == lines &&
+             (host.nvl.empty() || host.nvl[0].text == first_line) &&
+             interp.current_file() == script && interp.node_index() == node;
+        std::remove(host.sav_path("GAME99.sav").c_str());
+        std::printf("SAVTEST %s: %s node %d, %zu page lines\n",
+                    ok ? "PASS" : "FAIL", script.c_str(), node, lines);
+        return ok ? 0 : 1;
+    }
+
     // ---- main loop ----
     if (host.headless) {
         host.sel.active = false;
+        // debug aid: capture the save-system overlays (context menu, slot
+        // list, confirm) at the first wait, like FGOS_FADE_SHOTS
+        bool ov_shots = getenv("FGOS_OVERLAY_SHOTS") != nullptr;
         int clicks = 0;
         StepResult r = StepResult::Continue;
         while (clicks < headless_clicks && interp.steps_done < headless_clicks * 40) {
@@ -1368,6 +2180,21 @@ int main(int argc, char** argv) {
             if (r == StepResult::WaitClick) {
                 host.waiting_click = true;   // indicator visible in shots
                 host.wait_page_end = interp.wait_page_end();
+                if (ov_shots && clicks == 0) {
+                    host.overlay = GameHost::Ov::Ctx;
+                    host.ov_sel = 4;             // hover セーブ
+                    host.screenshot("ov_menu");
+                    host.ov_slot_mode = 1;
+                    host.refresh_slot_cache();
+                    host.overlay = GameHost::Ov::SlotList;
+                    host.ov_sel = 0;
+                    host.screenshot("ov_slots");
+                    host.confirm_kind = 0;
+                    host.confirm_slot = 1;
+                    host.overlay = GameHost::Ov::Confirm;
+                    host.screenshot("ov_confirm");
+                    host.overlay = GameHost::Ov::None;
+                }
                 if (clicks == 0) host.screenshot("first_text");
                 else if (clicks < 12) host.screenshot("wait");  // NVL accumulation sequence
                 clicks++;
@@ -1393,22 +2220,87 @@ int main(int argc, char** argv) {
             r = interp.step();
             continue;
         }
-        // WaitClick: render and pump until click
+        // WaitClick: render and pump until click. If a GI-1 fade is still
+        // running, the original's window is input-disabled for it (state 6
+        // -> EnableWindow(hwnd,0), restored at the state-9 finish): hold
+        // the wait WITHOUT the click indicator and swallow input while
+        // compose_frame advances the fade — the text line is already on
+        // screen by then (the executor never paused on GI).
+        bool mid_shot = false;
+        int last_tick_shot = -1;
+        bool every_tick = getenv("FGOS_FADE_SHOTS") != nullptr;
+        while (host.cg_fade_active) {
+            host.waiting_click = false;   // no CLICK indicator mid-fade
+            host.present();
+            // verification aid: one capture at the halfway tick (only with
+            // --shots, like every other screenshot); FGOS_FADE_SHOTS=1
+            // captures every tick instead (dark CGs barely change past
+            // tick ~5 — the clamp only bites channels above 16*tick)
+            int tick = (int)(SDL_GetTicks() - host.cg_fade_start)
+                       / GameHost::FADE_TICK_MS;
+            if ((!mid_shot && tick >= GameHost::FADE_TICKS / 2) ||
+                (every_tick && tick > last_tick_shot)) {
+                char tag[16];
+                if (every_tick) std::snprintf(tag, sizeof tag, "fade_t%d", tick);
+                else std::snprintf(tag, sizeof tag, "fade_mid");
+                host.screenshot(tag);
+                if (tick >= GameHost::FADE_TICKS / 2) mid_shot = true;
+                last_tick_shot = tick;
+            }
+            SDL_Event e;
+            while (SDL_PollEvent(&e)) {
+                if (e.type == SDL_QUIT) { host.persist_system_sav(); return 0; }
+                if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE) {
+                    host.persist_system_sav();
+                    return 0;
+                }
+            }
+            SDL_Delay(10);
+        }
         host.waiting_click = true;
         host.wait_page_end = interp.wait_page_end();
+        host.ctx_allowed = !host.sel.active;   // reading wait: menu available
         if (host.auto_mode && host.auto_wait_start == 0)
             host.auto_wait_start = SDL_GetTicks();
         host.present();
+        // auto-advance delay follows the message-speed setting
+        static const int ADV_MS[4] = {2000, 1200, 700, 300};
         bool advanced = host.auto_mode &&
-                        SDL_GetTicks() - host.auto_wait_start > 1200;
+                        SDL_GetTicks() - host.auto_wait_start >
+                            (unsigned)ADV_MS[host.cfg_speed];
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
-            if (e.type == SDL_QUIT) { return 0; }
+            if (e.type == SDL_QUIT) { host.persist_system_sav(); return 0; }
+            // ---- save-system overlays own all input while open ----
+            if (host.overlay != GameHost::Ov::None) {
+                host.handle_overlay_event(e);
+                if (host.quit_requested) {
+                    host.persist_system_sav();
+                    return 0;
+                }
+                continue;
+            }
             if (e.type == SDL_KEYDOWN) {
                 SDL_Keysym k = e.key.keysym;
-                if (k.sym == SDLK_ESCAPE) return 0;
+                if (k.sym == SDLK_ESCAPE) {
+                    if (host.ctx_allowed) {
+                        // ESC at a reading wait: open the right-click menu
+                        host.overlay = GameHost::Ov::Ctx;
+                        host.ov_sel = -1;
+                        continue;
+                    }
+                    host.persist_system_sav();
+                    return 0;
+                }
                 if (k.sym == SDLK_RETURN || k.sym == SDLK_SPACE || k.sym == SDLK_KP_ENTER)
                     advanced = true;
+            }
+            if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 3 &&
+                host.ctx_allowed) {
+                // right click while reading: context menu (sf-022)
+                host.overlay = GameHost::Ov::Ctx;
+                host.ov_sel = -1;
+                continue;
             }
             if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1) {
                 int btn = host.toolbar_button_at(e.button.x, e.button.y);
@@ -1422,10 +2314,12 @@ int main(int argc, char** argv) {
                     // like the original hit-test (states []510 + rects)
                     host.tb_pressed[btn] = false;
                     switch (btn) {
-                    case 0:  // << quickload (no save system yet: the original
-                             // is a no-op without ./system/game0.sav too)
-                        host.log("toolbar: quickload — no ./system/game0.sav "
-                                 "(save/load: roadmap)");
+                    case 0:  // << quickload: the original reads slot 0
+                             // (./SYSTEM/GAME0.sav — a no-op without it)
+                        if (!host.load_game(0))
+                            host.log("toolbar: quickload — no ./System/GAME0.sav");
+                        else
+                            host.just_loaded = true;
                         break;
                     case 1:  // < advance
                         advanced = true;
@@ -1445,7 +2339,12 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (advanced) {
+        if (host.just_loaded) {
+            // a load happened mid-wait: the restored page is already on
+            // screen — stay at the WaitClick, do not step the interpreter
+            host.just_loaded = false;
+            host.auto_wait_start = 0;
+        } else if (advanced) {
             host.auto_wait_start = 0;
             r = interp.step();
         } else {
@@ -1455,5 +2354,6 @@ int main(int argc, char** argv) {
     host.present();
     std::printf("fgos: script chain ended (%s), %d steps\n",
                 interp.current_file().c_str(), interp.steps_done);
+    host.persist_system_sav();
     return 0;
 }

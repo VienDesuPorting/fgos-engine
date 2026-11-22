@@ -110,6 +110,51 @@ void Interpreter::index_labels() {
     }
 }
 
+// ---- save system (see script.h; node semantics = original 0x408ae0) ----
+// A "node" is one significant line: not a '/' comment, not blank, not a
+// ':' label definition. Text lines and commands (including dead ones the
+// executor skips) each count as one node.
+static bool sav_is_node(const std::string& raw) {
+    const std::string l = strip(raw);
+    if (l.empty() || l[0] == '/' || l[0] == ':') return false;
+    return true;
+}
+
+int Interpreter::node_index() const {
+    // index of the last EXECUTED node: count significant lines among
+    // lines[0..pc_-1] and subtract one (pc_ sits after the line that
+    // produced the current wait). pc_ == 0 (nothing run) -> -1.
+    int count = 0;
+    for (int i = 0; i < pc_ && i < (int)cur_.lines.size(); i++)
+        if (sav_is_node(cur_.lines[i])) count++;
+    return count - 1;
+}
+
+bool Interpreter::resume(const std::string& script_file, int node) {
+    if (!jump_file(script_file)) return false;
+    // continue with the node AFTER `node`: walk significant lines, stop at
+    // the (node+1)-th; pc_ lands on its raw line index.
+    int seen = 0;
+    int i = 0;
+    for (; i < (int)cur_.lines.size(); i++) {
+        if (!sav_is_node(cur_.lines[i])) continue;
+        if (seen == node + 1) break;
+        seen++;
+    }
+    pc_ = i;
+    // NVL state as a fresh TL wait leaves it: the restored page is already
+    // on screen (host side), the next text block appends normally.
+    pending_.clear();
+    pending_centered_ = false;
+    page_wait_ = false;
+    flush_wait_ = true;
+    tp_clear_ = false;
+    wait_page_end_ = false;
+    call_stack_.clear();
+    end_requested_ = false;
+    return true;
+}
+
 bool Interpreter::jump_label(const std::string& name) {
     std::string key = name;
     if (!key.empty() && key[0] == ':') key = key.substr(1);
@@ -187,6 +232,16 @@ void Interpreter::exec_assign(const std::string& line) {
 }
 
 std::vector<std::u32string> Interpreter::parse_cs(const std::string& line, std::u32string& question) {
+    // Reverse of Fgos.exe: the CS handler (stub 0x40895d -> 0x405860 ->
+    // parse 0x4058e0) splits the line with the format '%s %s %s %s'
+    // (string @0x420618) into: token, question, option1, option2. The
+    // split is on half-width spaces only, so each option token keeps its
+    // leading fullwidth space plus the 《…》 brackets and the author's
+    // padding spaces inside (O0.psf: '…？ 　《あんな…。　　　　　　　》 　《…》')
+    // — the padding is what makes the closing brackets align in a column
+    // on screen (measured on the PC reference: option ink spans exactly
+    // 22 cells = 528px). The strings are copied verbatim into the text
+    // window buffer (0x40fd20 -> lines 0/1/2 at +0x510/+0x54c/+0x588).
     std::u32string all = cp932_to_utf32(line);
     std::vector<std::u32string> opts;
     size_t pos = 0;
@@ -195,15 +250,15 @@ std::vector<std::u32string> Interpreter::parse_cs(const std::string& line, std::
         if (a == std::u32string::npos) break;
         size_t b = all.find(U'》', a);
         if (b == std::u32string::npos) break;
-        std::u32string o = all.substr(a + 1, b - a - 1);
-        while (!o.empty() && (o.back() == U'　' || o.back() == U' ')) o.pop_back();
-        opts.push_back(o);
+        size_t s = a;
+        while (s > 0 && all[s - 1] == U'　') s--;   // token keeps its 　
+        opts.push_back(all.substr(s, b - s + 1));
         pos = b + 1;
     }
     size_t first = all.find(U'《');
     question = all.substr(0, first == std::u32string::npos ? all.size() : first);
     while (!question.empty() &&
-           (question.back() == U'　' || question.back() == U' ' || question.back() == U'\t'))
+           (question.back() == U' ' || question.back() == U'\t'))
         question.pop_back();
     return opts;
 }
@@ -591,7 +646,21 @@ StepResult Interpreter::step() {
     // ---- graphics ---------------------------------------------------------
     if (up == "GL") { host_.load_cg(arg_int(0, -1)); return StepResult::Continue; }
     if (up == "GO") { host_.clear_cg(); return StepResult::Continue; }
-    if (up == "GI") { return StepResult::Continue; } // display/layer mode: approximated
+    // GI mode — show the CG. Reverse of Fgos.exe: the run stub (vtable
+    // 0x41e088 slot0 @0x405a10) calls 0x410770(gfx, mode), which returns
+    // at once (eax=1, no executor suspension) — the script keeps running
+    // into the first text wait while the fade plays; the PC reference
+    // shows S1 line 1 over the still-developing CG 200. mode 1 ->
+    // 0x402560 case 1 -> 0x401f90 = fade-in (state 6, SetTimer 3ms —
+    // effective ~50ms on Win9x, 15 ticks, every channel +16 clamped at
+    // the target, start = target&15; window input-disabled for the
+    // duration, EnableWindow again at the state-9 finish — the click
+    // wait only becomes interactive after the fade). mode 0/2 also blit
+    // 640x456 layer0 -> screen at once. Scripts: 954x "GI 1", 280x "GI 0".
+    if (up == "GI") {
+        host_.show_cg(arg_int(0, 1));
+        return StepResult::Continue;
+    }
     // ---- audio ------------------------------------------------------------
     // CDP n f — play CD-DA track n (physical track number; the original
     // issues MCI_PLAY cdaudio with TMSF dwFrom = track). f = loop flag.
@@ -653,7 +722,7 @@ StepResult Interpreter::step() {
     }
     // ---- variables --------------------------------------------------------
     if (!up.empty() && up[0] == '$') { exec_assign(line); return StepResult::Continue; }
-    if (up == "#G") return StepResult::Continue; // marks persistent var: no-op in skeleton
+    if (up == "#G") return StepResult::Continue; // marks persistent var: no-op (no .SAV system yet)
     // ---- no-ops (incl. dead commands skipped by the original engine) ------
     if (up == "AW" || up == "RM" || up == "TO" || up == "FC" || up == "WPS" ||
         up == "RL" || up == "CO" || up == "TTL" || up == "FLOG" ||
@@ -661,7 +730,7 @@ StepResult Interpreter::step() {
         return StepResult::Continue;
     }
     if (up == "MVP") {
-        host_.log("MVP (movie): " + rest + " — playback not implemented in skeleton");
+        host_.log("MVP (movie): " + rest + " — video playback not implemented yet");
         return StepResult::Continue;
     }
 

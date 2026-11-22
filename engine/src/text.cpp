@@ -21,7 +21,7 @@ static bool is_kinsoku_close(char32_t c) {
 }
 
 bool Font::load(const std::string& ttf_path, float px, int line_h,
-                Mode mode) {
+                Mode mode, int snap_thr) {
     std::vector<uint8_t> data = slurp_file(ttf_path);
     if (data.empty()) return false;
     // GetFontOffsetForIndex returns 0 for plain TTF/OTF and the first font
@@ -37,6 +37,7 @@ bool Font::load(const std::string& ttf_path, float px, int line_h,
     stb_ = fi;
     px_ = px;
     mode_ = mode;
+    snap_thr_ = snap_thr;
     float scale = stbtt_ScaleForPixelHeight(fi, px);
     int d1, d2, d3;
     stbtt_GetFontVMetrics(fi, &asc_, &d1, &d2);
@@ -97,8 +98,11 @@ const Font::Glyph* Font::glyph(char32_t cp) {
             // (rasterized at ~110 alpha); x2 keeps them solid while the
             // antialiasing fringe (<40) still drops out. BOLD keeps 160
             // (thick already); CRISP drops to 120 so undilated gothic
-            // strokes survive at ~2px.
-            int thr = mode_ == RENDER_BOLD ? 160 : 120;
+            // strokes survive at ~2px. The name-field mincho overrides to
+            // 70 (load arg): its TTF outlines are lighter than MS Mincho's
+            // embedded bitmaps, so the fringe is kept (~2.6px strokes).
+            int thr = snap_thr_ ? snap_thr_
+                      : (mode_ == RENDER_BOLD ? 160 : 120);
             for (auto& v : bmp) {
                 int t = v * 2;
                 if (t > 255) t = 255;

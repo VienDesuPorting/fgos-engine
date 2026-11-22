@@ -26,6 +26,10 @@ inline std::u32string cp1251_to_utf32(const std::string& s) {
 // dispatch by encoding (Auto resolves to CP932 — decide beforehand)
 std::u32string decode_text(const std::string& s, Enc e);
 std::string utf32_to_utf8(const std::u32string& s);
+// UTF-32 -> CP932 bytes (reverse table, built once lazily). Text that came
+// from CP932 round-trips; unmappable codepoints become '?'. Used by the
+// .SAV writer (G_TEXT*/G_NAME* hold CP932 payload strings).
+std::string utf32_to_cp932(const std::u32string& s);
 
 // Heuristic per-file sniff: Japanese VN text always contains hiragana/
 // katakana CP932 lead bytes (0x82/0x83) with valid trails; CP1251 Cyrillic

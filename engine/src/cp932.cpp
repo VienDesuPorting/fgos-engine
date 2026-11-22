@@ -1,5 +1,7 @@
 #include "cp932.h"
 #include "cp932_table.inc"
+#include <algorithm>
+#include <vector>
 
 namespace fgos {
 
@@ -104,5 +106,66 @@ std::string utf32_to_utf8(const std::u32string& s) {
     }
     return out;
 }
+
+std::string utf32_to_cp932(const std::u32string& s) {
+    // Reverse map over the flat decode table: cp932 code -> unicode. Built
+    // once on first use (23375 entries, UCS-2). Unmapped -> '?'.
+    struct Rev {
+        std::vector<std::pair<char32_t, uint16_t>> pairs;
+        Rev() {
+            pairs.reserve(23375);
+            for (unsigned i = 0; i < DBL_SIZE + KANA_SIZE; i++) {
+                unsigned short u = CP932_TO_UNI[i];
+                if (!u) continue;
+                // index -> CP932 bytes: [0, DBL_SIZE) double-byte,
+                // [DBL_SIZE, +KANA) halfwidth katakana 0xA1..
+                uint16_t code;
+                if (i < DBL_SIZE) {
+                    unsigned lead = i / 188, trail = i % 188;
+                    uint8_t l = (uint8_t)(lead + 0x81);
+                    uint8_t t = trail < 63 ? (uint8_t)(trail + 0x40)
+                                           : (uint8_t)(trail - 63 + 0x80);
+                    code = (uint16_t)((l << 8) | t);
+                } else {
+                    code = (uint16_t)(0xA1 + (i - DBL_SIZE));
+                }
+                pairs.push_back({(char32_t)u, code});
+            }
+            std::sort(pairs.begin(), pairs.end());
+        }
+        bool lookup(char32_t u, uint16_t& code) const {
+            auto it = std::lower_bound(pairs.begin(), pairs.end(), u,
+                [](const std::pair<char32_t, uint16_t>& p, char32_t v) {
+                    return p.first < v;
+                });
+            if (it == pairs.end() || it->first != u) return false;
+            code = it->second;
+            return true;
+        }
+    };
+    static const Rev rev;
+
+    std::string out;
+    out.reserve(s.size() * 2);
+    for (char32_t c : s) {
+        if (c < 0x80) {
+            out += (char)c;
+            continue;
+        }
+        uint16_t code;
+        if (rev.lookup(c, code)) {
+            if (code < 0x80) out += (char)code;              // (not produced)
+            else if (code < 0x100) out += (char)code;        // halfwidth kana
+            else {
+                out += (char)(code >> 8);
+                out += (char)(code & 0xFF);
+            }
+        } else {
+            out += '?';
+        }
+    }
+    return out;
+}
+
 
 } // namespace fgos

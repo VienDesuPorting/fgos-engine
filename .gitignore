@@ -1,28 +1,29 @@
+
+!docs/img/*.png
 # build
+# game data — never commit
+# local extracted SDL dev package
+# runtime output
+# winmm_proxy build artifacts
+*.SAV
+*.avi
+*.bmp
+*.fgf
+*.png
+*.psf
+*.wav
+SadisticMedicine/
+__pycache__/
+build/
+debs/
 engine/fgos
 engine/src/*.o
-build/
-# runtime output
-shots/
-*.bmp
-*.png
-!docs/img/*.png
-# game data — never commit
-SadisticMedicine/
 game/
-*.psf
-*.fgf
-*.wav
-*.avi
-*.SAV
-# local extracted SDL dev package
 sdl2dev/
-debs/
-
-# winmm_proxy build artifacts
+shots/
 tools/winmm_proxy/*.o
-tools/winmm_proxy/winmm.dll
+tools/winmm_proxy/build_nocrt.err
 tools/winmm_proxy/mci_harness.exe
 tools/winmm_proxy/test_router
-tools/winmm_proxy/build_nocrt.err
+tools/winmm_proxy/winmm.dll
 tools/winmm_proxy/winmm_proxy.lib

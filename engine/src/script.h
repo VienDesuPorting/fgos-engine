@@ -47,6 +47,16 @@ struct Host {
     virtual void clear_text() = 0;
     virtual void load_cg(int number) = 0;
     virtual void clear_cg() = 0;
+    // GI mode: show the just-loaded CG. mode 1 = fade-in transition
+    // (Fgos.exe: 0x410770 -> 0x402560 -> 0x401f90, state 6, 15 WM_TIMER
+    // ticks, +16/channel clamped at target, ~50ms/tick). 0x410770 RETURNS
+    // AT ONCE — the executor does not pause on GI: it keeps running into
+    // the first text wait while the fade plays (PC reference: S1 line 1
+    // is already on screen while CG 200 is still developing). The host
+    // must block input for the transition duration (the original disables
+    // the window at state 6 and re-enables it at the state-9 finish).
+    // mode 0 = instant. Returns true when a transition started.
+    virtual bool show_cg(int mode) { (void)mode; return false; }
     // audio
     virtual void bgm_play(int n, bool loop) = 0;   // CDP n loop: CD-DA track n (0/1 = stop)
     virtual void bgm_stop() = 0;
@@ -111,6 +121,20 @@ public:
     // "CLICK" after the line), true = TP wait or page overflow (states 4/5,
     // sf-002 "paper sheet" — the click turns the page)
     bool wait_page_end() const { return wait_page_end_; }
+
+    // ---- save system (CFgosData G_SCRIPT/G_STEP, Fgos.exe 0x408ae0) ----
+    // The original parses a script into a node list: one node per
+    // significant line (comments '/', blanks and ':' label definitions
+    // skipped). G_STEP stored in GAME saves = index of the last EXECUTED
+    // node (a text line and its terminating TL are separate nodes; the
+    // reference save at S1's first wait holds G_STEP=6 = the TL node —
+    // nodes CDS,CDP,GO,GL,GI,text,TL are 0..6). node_index() reports the
+    // same value for our line-based pc_; resume() seeks to it (execution
+    // continues with the node AFTER it, so the restored NVL page is not
+    // re-appended) and resets the NVL flip-flop state the way a fresh
+    // TL wait leaves it.
+    int node_index() const;
+    bool resume(const std::string& script_file, int node);
 
     // stats for debugging / headless runs
     int steps_done = 0;

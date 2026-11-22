@@ -128,6 +128,28 @@ CDDA движок продолжит без музыки, отметив это 
 эмулирует MCI cdaudio через `CDDA\trackNN.wav` (луп и звуки WVP работают;
 подробности — tools/winmm_proxy/README.md, анализ — docs/FORMATS.md §6.1).
 
+## Графика (.fgf): извлечение и PNG
+
+`tools/fgf_extract.py` — извлечение BMP из архивов `.fgf` с опциональной
+конвертацией в PNG (энкодер встроенный, Pillow не нужен; поддержаны оба
+варианта ассетов — 24-битные `16Bit/*.fgf` и 8-битные палитровые
+`8Bit/*.fgf`, логика декодера повторяет engine/src/bmp.cpp):
+
+```bash
+python3 tools/fgf_extract.py --list 16Bit/system.fgf      # оглавление
+python3 tools/fgf_extract.py 16Bit/*.fgf -o out           # сырые BMP
+python3 tools/fgf_extract.py --png 16Bit/system.fgf -o out        # только PNG
+python3 tools/fgf_extract.py --png --keep-bmp 8Bit/title.fgf -o out  # BMP+PNG
+python3 tools/fgf_extract.py --png --skip-stub --filter 'sf-0*' \
+    16Bit/event.fgf -o out   # без заглушек 1x1, по маске имён
+```
+
+Каждый архив пишется в свой подкаталог `out/<имя архива>/`. `fgos_tool.py`
+(`fgf-list` / `fgf-extract --png`) — тонкие обёртки над этим же модулем.
+Проверено: raw-извлечение байт-идентично старой выгрузке, декодер
+попиксельно совпадает с PIL (40/40 на system+8Bit+load; event.fgf —
+168 CG → PNG за ~6 с).
+
 > Если SDL2-dev ставится без root: `apt-get download libsdl2-dev && dpkg -x
 > libsdl2-dev*.deb sdl2dev && make SDL_PREFIX=$PWD/sdl2dev/usr` — заголовки
 > подхватятся из распакованного пакета, линковка идёт с системной libSDL2.

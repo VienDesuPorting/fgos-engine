@@ -17,8 +17,13 @@ public:
     enum Mode { RENDER_AA, RENDER_BOLD, RENDER_CRISP };
     // line_h: fixed line pitch in px (0 = auto, px*1.25). The PC original
     // uses a 30px pitch for its 22-23px NVL text — pass it explicitly.
+    // snap_thr: snap threshold for BOLD/CRISP on the doubled alpha
+    //           (0 = mode default: BOLD 160, CRISP 120). The name-entry
+    //           field mincho uses 70 — MS Mincho's embedded small-size
+    //           bitmaps are heavier than IPA Mincho outlines, so the
+    //           AA fringe is kept to reach the reference ~2.6px strokes.
     bool load(const std::string& ttf_path, float px, int line_h = 0,
-              Mode mode = RENDER_AA);
+              Mode mode = RENDER_AA, int snap_thr = 0);
     bool ok() const { return !atlas_.empty(); }
     float size() const { return px_; }
     int line_height() const { return line_h_; }
@@ -47,6 +52,7 @@ private:
     float px_ = 24;
     int line_h_ = 0, asc_ = 0;
     int mode_ = RENDER_AA;
+    int snap_thr_ = 0;                 // 0 = mode default (BOLD 160 / CRISP 120)
     std::vector<uint8_t> atlas_;
     int atlas_w_ = 0, atlas_h_ = 0;
     std::vector<Glyph> glyphs_;      // parallel to cache keys
