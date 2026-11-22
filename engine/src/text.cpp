@@ -20,7 +20,8 @@ static bool is_kinsoku_close(char32_t c) {
     }
 }
 
-bool Font::load(const std::string& ttf_path, float px, int line_h) {
+bool Font::load(const std::string& ttf_path, float px, int line_h,
+                Mode mode) {
     std::vector<uint8_t> data = slurp_file(ttf_path);
     if (data.empty()) return false;
     // GetFontOffsetForIndex returns 0 for plain TTF/OTF and the first font
@@ -35,6 +36,7 @@ bool Font::load(const std::string& ttf_path, float px, int line_h) {
     keep[fi] = std::move(data);
     stb_ = fi;
     px_ = px;
+    mode_ = mode;
     float scale = stbtt_ScaleForPixelHeight(fi, px);
     int d1, d2, d3;
     stbtt_GetFontVMetrics(fi, &asc_, &d1, &d2);
@@ -63,6 +65,46 @@ const Font::Glyph* Font::glyph(char32_t cp) {
     if (gl.w > 0 && gl.h > 0) {
         std::vector<uint8_t> bmp((size_t)gl.w * gl.h);
         stbtt_MakeGlyphBitmap(fi, bmp.data(), gl.w, gl.h, gl.w, scale, scale, g);
+        if (mode_ == RENDER_BOLD) {
+            // 3x3 max-dilate: 1px-thin TTF strokes grow to ~3px, matching
+            // the original's dense bitmap UI font.
+            int nw = gl.w + 2, nh = gl.h + 2;
+            std::vector<uint8_t> dil((size_t)nw * nh, 0);
+            for (int row = 0; row < nh; row++) {
+                for (int c = 0; c < nw; c++) {
+                    uint8_t m = 0;
+                    for (int dy = -1; dy <= 1; dy++) {
+                        for (int dx = -1; dx <= 1; dx++) {
+                            int sy = row - 1 + dy, sx = c - 1 + dx;
+                            if (sy >= 0 && sy < gl.h && sx >= 0 && sx < gl.w) {
+                                uint8_t v = bmp[(size_t)sy * gl.w + sx];
+                                if (v > m) m = v;
+                            }
+                        }
+                    }
+                    dil[(size_t)row * nw + c] = m;
+                }
+            }
+            bmp = std::move(dil);
+            gl.x0 -= 1;
+            gl.y0 -= 1;
+            gl.w = nw;
+            gl.h = nh;
+        }
+        if (mode_ == RENDER_BOLD || mode_ == RENDER_CRISP) {
+            // crisp bitmap look: double the alpha, then snap. Plain
+            // thresholding at 128 eats 1px strokes of glyphs like 也
+            // (rasterized at ~110 alpha); x2 keeps them solid while the
+            // antialiasing fringe (<40) still drops out. BOLD keeps 160
+            // (thick already); CRISP drops to 120 so undilated gothic
+            // strokes survive at ~2px.
+            int thr = mode_ == RENDER_BOLD ? 160 : 120;
+            for (auto& v : bmp) {
+                int t = v * 2;
+                if (t > 255) t = 255;
+                v = t >= thr ? 255 : 0;
+            }
+        }
         // append to atlas (right edge, grow height)
         const int pad = 1;
         if (atlas_w_ == 0) { atlas_w_ = 1024; atlas_h_ = 0; atlas_.clear(); }

@@ -383,8 +383,9 @@ StepResult Interpreter::step() {
         page_wait_ = false;
         if (!pending_.empty()) {
             flush_text();
-            if (!pending_.empty()) { page_wait_ = true; return StepResult::WaitClick; }
-            if (tp_clear_) { tp_clear_ = false; page_wait_ = true; return StepResult::WaitClick; }
+            if (!pending_.empty()) { page_wait_ = true; wait_page_end_ = true; return StepResult::WaitClick; }
+            if (tp_clear_) { tp_clear_ = false; page_wait_ = true; wait_page_end_ = true; return StepResult::WaitClick; }
+            wait_page_end_ = false;
             return flush_wait_ ? StepResult::WaitClick : StepResult::Continue;
         }
         if (tp_clear_) { tp_clear_ = false; return StepResult::Continue; }
@@ -445,11 +446,13 @@ StepResult Interpreter::step() {
             flush_text();
             page_wait_ = true;
             tp_clear_ = true;
+            wait_page_end_ = true;
             return StepResult::WaitClick;
         }
         if (word == "TL" || word == "TH") {
             flush_wait_ = (word == "TL");
-            if (!flush_text()) { page_wait_ = true; return StepResult::WaitClick; }
+            if (!flush_text()) { page_wait_ = true; wait_page_end_ = true; return StepResult::WaitClick; }
+            wait_page_end_ = false;
             return flush_wait_ ? StepResult::WaitClick : StepResult::Continue;
         }
         // ---- interaction ----
@@ -573,7 +576,8 @@ StepResult Interpreter::step() {
     if (up == "TL" || up == "TH" || up == "TC") {
         if (up == "TC") pending_centered_ = true;
         flush_wait_ = (up != "TH");
-        if (!flush_text()) { page_wait_ = true; return StepResult::WaitClick; }
+        if (!flush_text()) { page_wait_ = true; wait_page_end_ = true; return StepResult::WaitClick; }
+        wait_page_end_ = false;
         return flush_wait_ ? StepResult::WaitClick : StepResult::Continue;
     }
     if (up == "TP") {
@@ -581,6 +585,7 @@ StepResult Interpreter::step() {
         flush_text();
         page_wait_ = true;
         tp_clear_ = true;
+        wait_page_end_ = true;
         return StepResult::WaitClick;
     }
     // ---- graphics ---------------------------------------------------------

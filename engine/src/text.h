@@ -8,9 +8,17 @@ namespace fgos {
 
 class Font {
 public:
+    // Bake-time rendering modes:
+    //   RENDER_AA    — plain antialiased glyphs (main NVL text).
+    //   RENDER_BOLD  — 3x3 max-dilate + alpha x2 + snap: the name-entry
+    //                  fields use the original's dense bitmap mincho.
+    //   RENDER_CRISP — alpha x2 + snap only (no dilation): the candidate
+    //                  table's gothic glyphs (uniform ~2px strokes).
+    enum Mode { RENDER_AA, RENDER_BOLD, RENDER_CRISP };
     // line_h: fixed line pitch in px (0 = auto, px*1.25). The PC original
     // uses a 30px pitch for its 22-23px NVL text — pass it explicitly.
-    bool load(const std::string& ttf_path, float px, int line_h = 0);
+    bool load(const std::string& ttf_path, float px, int line_h = 0,
+              Mode mode = RENDER_AA);
     bool ok() const { return !atlas_.empty(); }
     float size() const { return px_; }
     int line_height() const { return line_h_; }
@@ -38,6 +46,7 @@ public:
 private:
     float px_ = 24;
     int line_h_ = 0, asc_ = 0;
+    int mode_ = RENDER_AA;
     std::vector<uint8_t> atlas_;
     int atlas_w_ = 0, atlas_h_ = 0;
     std::vector<Glyph> glyphs_;      // parallel to cache keys

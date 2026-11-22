@@ -106,6 +106,11 @@ public:
     Dialect dialect() const { return dialect_; }
     const std::string& current_file() const { return cur_.file_name; }
     int pc() const { return pc_; }
+    // kind of the current WaitClick, mirroring the original script window
+    // states (0x40fa40/0x40fbc0): false = TL wait (states 2/3, sf-001
+    // "CLICK" after the line), true = TP wait or page overflow (states 4/5,
+    // sf-002 "paper sheet" — the click turns the page)
+    bool wait_page_end() const { return wait_page_end_; }
 
     // stats for debugging / headless runs
     int steps_done = 0;
@@ -134,6 +139,7 @@ private:
     bool page_wait_ = false;
     bool flush_wait_ = true;
     bool tp_clear_ = false;
+    bool wait_page_end_ = false;
 
     void index_labels();
     bool jump_label(const std::string& name);

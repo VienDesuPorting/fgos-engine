@@ -15,6 +15,8 @@
 #include "text.h"
 #include "audio.h"
 #include "util.h"
+#include "cp932.h"
+#include "name_dict.h"
 #include <SDL.h>
 #include <cstring>
 #include <cstdio>
@@ -61,6 +63,8 @@ struct GameHost : Host {
     FGFArchive system_fgf;     // 16Bit/system.fgf — UI sprites (sf-001/002)
     Audio audio;
     Font font;
+    Font font_small;   // 18px bold mincho: name-entry field glyphs
+    Font font_cand;    // 18px crisp gothic: name-entry candidate table
 
     // --- frame composition ---
     SDL_Surface* frame = nullptr;      // 640x480 ARGB8888
@@ -78,6 +82,99 @@ struct GameHost : Host {
     };
     std::vector<NvlLine> nvl;          // visible lines, max NVL_MAX_LINES
     SDL_Surface* spr_click[2] = {};    // sf-001 / sf-002 (color-keyed)
+
+    // --- toolbar (CToolbarWindow, reverse of Fgos.exe @0x412a90) ---
+    // 640x24 bar at y=456: sf-006 base (white, S/M logos at both ends) +
+    // four 145x24 marble cells from sf-005 (normal row / pressed row per
+    // button, sheet layout 4 x 48px bands: [normal 24 | pressed 24]).
+    SDL_Surface* spr_tb_face = nullptr;    // sf-006, opaque
+    SDL_Surface* spr_tb_cells = nullptr;   // sf-005, white = transparent
+    bool tb_pressed[4] = {};
+
+    // --- main menu (window type 10, reverse of Fgos.exe @0x4047f0) ---
+    // Background sf-003 (640x480 title art, no buttons) + button sheet
+    // sf-004 (168x288: item i normal cell at y=i*48, selected at y=i*48+24;
+    // the paint loop @0x404ff0 blits 160x24 from sheet x=0 to (240, 256+i*24),
+    // no color key — cells are opaque plates; hit rects are the same
+    // 160x24 bands, mouse hover switches to the selected cell).
+    SDL_Surface* spr_menu_bg = nullptr;      // sf-003
+    SDL_Surface* spr_menu_cells = nullptr;   // sf-004
+    bool sprite_menu = false;                // type-10 menu is on screen
+    bool menu_mouse_down = false;            // LMB held: hover shows only
+                                             // while pressed (wParam MK_LBUTTON
+                                             // is stored at +0xe0 by 0x4033a0;
+                                             // the move handler 0x4050d0 ANDs
+                                             // it with PtInRect, the down
+                                             // handler 0x405080 highlights
+                                             // unconditionally, the up handler
+                                             // 0x405130 activates)
+    static const int MM_X = 240, MM_Y0 = 256, MM_W = 160, MM_H = 24, MM_N = 6;
+
+    // --- system screens (window types 12..15, ctors 0x411640/0x4108e0/
+    // 0x40ae80/0x40a9a0; routing per start.psf: 2->14 load, 3->12 omake,
+    // 4->13 config, 5->15 help) ---
+    // Full-bg screens; types 13..15 additionally blit a 160x24
+    // 「タイトルに戻る」 button at (240, 382) from sheets sf-019/028/030
+    // (normal row y=0, pressed y=24 — paint 0x41114a, hit rects +0x590 /
+    // +0x634 hold (240,382,400,406) on all three). Type 12 (S.M SOUND
+    // OPERATING SYSTEM — omake gallery + CD player, sf-014/015/016/024)
+    // has no return button; bg only for now.
+    SDL_Surface* spr_sys_bg[4] = {};    // types 12..15 <- sf-013/017/020/029
+    SDL_Surface* spr_sys_btn[4] = {};   // nullptr, sf-019, sf-028, sf-030
+    int sys_screen = 0;                 // active screen type (0 = none)
+    bool sys_btn_on = false;            // 戻る button pressed state
+    int menu_choice = 0;                // --menu-choice: first headless pick
+    static const int SB_X = 240, SB_Y = 382, SB_W = 160, SB_H = 24;
+
+    // --- name entry (window type 6, CTextWindow ctor 0x40c730) ---
+    // Sprites: sf-007 bg; sf-008/sf-009 = 7 mode buttons 100x24 (normal /
+    // active); sf-010 = page arrows; sf-011/012/027 = 50-cell katakana
+    // reading grid 30x30 (normal / blink / red). Layout from the rect init
+    // 0x40cbb0: buttons cascade diagonally on the right; grid 10x5 at
+    // (306,292); candidates = 16x6x20px text cells at (72,132) (hit test
+    // 0x40d0cd); page arrows at (18,317)=next / (18,107)=prev. Default
+    // name 外崎史也 is pre-filled (ctor +0x630/+0x640), state=4, kanji
+    // mode with the ア page. 決定 stores both buffers (0x40d598 → options
+    // 0x420c20/0x420c1c → here: interpreter &姓&/&名& fields).
+    SDL_Surface* spr_ne_bg = nullptr;       // sf-007
+    SDL_Surface* spr_ne_btn = nullptr;      // sf-008
+    SDL_Surface* spr_ne_btn_hi = nullptr;   // sf-009
+    SDL_Surface* spr_ne_arrow = nullptr;    // sf-010
+    SDL_Surface* spr_ne_kb = nullptr;       // sf-011
+    SDL_Surface* spr_ne_kb_hi = nullptr;    // sf-012
+    SDL_Surface* spr_ne_kb_red = nullptr;   // sf-027
+    bool name_ui = false;                   // sprite name-entry active
+    int ne_state = 4;                       // next slot 0..4
+    uint16_t ne_buf[2][2] = {{0x8a4f, 0x8de8}, {0x8e6a, 0x96e7}};  // 外崎/史也
+    int ne_mode = 3;                        // 0=平仮名 1=片仮名 2=英数字 3=漢字
+    int ne_scroll = 0;                      // kanji page offset (flat dict)
+    int ne_group = -1;                      // selected reading cell (red)
+    uint16_t ne_cand[96] = {};              // candidate page (CP932, 0 = blank)
+    int ne_hover_btn = -1, ne_hover_cell = -1, ne_hover_cand = -1,
+        ne_hover_arrow = -1;
+    Interpreter* interp = nullptr;          // set by main() for &姓&/&名&
+    static constexpr int NE_BTN_RECT[7][4] = {
+        {497, 85, 597, 109}, {467, 115, 567, 139}, {437, 145, 537, 169},
+        {407, 175, 507, 199}, {525, 175, 625, 199}, {495, 205, 595, 229},
+        {465, 235, 565, 259}};
+    static constexpr int NE_GRID_X = 306, NE_GRID_Y = 292, NE_CELL = 30;  // 10x5
+    static constexpr int NE_CAND_X = 72, NE_CAND_Y = 132, NE_CCELL = 20;  // 16x6
+    static constexpr int NE_ARROW_RECT[2][4] = {{18, 317, 48, 347},
+                                                {18, 107, 48, 137}};  // next, prev
+    // name text: fixed 20px widget cells measured from the PC reference
+    // (ink 外崎 at x 155.5, 史也 at 298.5, ink y 70..86 — widget call
+    // 0x40a670 passes y = 0x46 = 70)
+    static constexpr int NE_NAME_X[2] = {155, 298}, NE_NAME_CELL = 20,
+                         NE_NAME_Y = 87;
+
+    bool show_toolbar = false;             // FGOS dialect only
+    bool text_hidden = false;              // btn3 (x): hide the NVL window
+    bool auto_mode = false;                // btn2 (<>): auto-advance waits
+    bool waiting_click = false;            // interpreter is at WaitClick
+    bool wait_page_end = false;            // TL wait (sf-001) vs TP/page (sf-002)
+    Uint32 auto_wait_start = 0;            // ticks when the current wait began
+
+    static const int TB_Y = 456, TB_BTN_X0 = 30, TB_BTN_W = 145, TB_BTNS = 4;
 
     // --- overlays ---
     struct Selector {
@@ -241,9 +338,37 @@ struct GameHost : Host {
     int show_menu(const std::u32string& title, int type) override {
         if (type == 6) return name_entry();
         if (type == 10) {
-            // Main menu. The original draws this from system.fgf bitmaps with
-            // fixed regions; the skeleton uses a plain vertical menu
-            // (labels are placeholders, semantics per start.psf: $I = 1..6).
+            // Main menu = window type 10 (ctor 0x4047f0): sf-003 background
+            // + six 160x24 button cells from sf-004 at (240, 256+i*24).
+            // Labels are baked into the sprites (最初から始める…ゲーム終了);
+            // result is $I = 1..6 per start.psf. Falls back to a text menu
+            // only when system.fgf is missing (CC mode).
+            if (spr_menu_bg && spr_menu_cells) {
+                sprite_menu = true;
+                sel.active = true;
+                sel.title.clear();
+                sel.opts.clear();
+                sel.sel = -1;   // nothing hovered until the button is pressed
+                menu_mouse_down = false;
+                // The original plays the title BGM from the window itself:
+                // after creating the type-10 window the engine calls the CDS
+                // handler (stop) and then CDP 7 1 (0x404c14/0x404c2a) — CD-DA
+                // track 7 looped; on close (WM_TIMER state 3 @0x404dec) it
+                // stops again.
+                bgm_play(7, true);
+                if (!shot_dir.empty() && shots < 40) screenshot("mainmenu");
+                int r;
+                if (headless && menu_choice != 0) {  // --menu-choice test hook
+                    r = menu_choice;
+                    menu_choice = 0;
+                } else {
+                    r = run_selector();
+                }
+                bgm_stop();
+                sprite_menu = false;
+                sel.active = false;
+                return r;
+            }
             static const char* items[] = {
                 "はじめから", "つづきから", "おまけ", "設定", "補足説明", "やめる",
             };
@@ -255,6 +380,33 @@ struct GameHost : Host {
             int r = run_selector();
             sel.active = false;
             return r;
+        }
+        if (type >= 12 && type <= 15) {
+            // System screens (start.psf routing: load=14, omake=12, config=13,
+            // help=15). Sprite screens from system.fgf; the script ignores the
+            // result (JP :HEAD back to the menu). Config/load/omake are
+            // display-only for now: no .SAV system, no options engine yet.
+            int i = type - 12;
+            if (spr_sys_bg[i]) {
+                sys_screen = type;
+                sys_btn_on = false;
+                menu_mouse_down = false;
+                sel.active = true;
+                sel.title.clear();
+                sel.opts.clear();
+                char tag[16];
+                std::snprintf(tag, sizeof tag, "screen%d", type);
+                if (!shot_dir.empty() && shots < 40) screenshot(tag);
+                if (headless) {  // screens close immediately, menu returns
+                    sys_screen = 0;
+                    sel.active = false;
+                    return 1;
+                }
+                int r = run_selector();
+                sys_screen = 0;
+                sel.active = false;
+                return r;
+            }
         }
         // generic selector (window style etc.) — option texts live in
         // system.fgf bitmaps in the original; skeleton shows numbered options.
@@ -279,17 +431,80 @@ struct GameHost : Host {
         return r;
     }
 
+    // ---- name entry helpers (CTextWindow semantics) ----
+    void ne_build_page() {
+        if (ne_mode == 0) {
+            for (int i = 0; i < 96; i++) ne_cand[i] = nd::HIRA[i];
+        } else if (ne_mode == 1) {
+            for (int i = 0; i < 96; i++) ne_cand[i] = nd::KATA[i];
+        } else if (ne_mode == 2) {
+            for (int i = 0; i < 96; i++) ne_cand[i] = i < 80 ? nd::ALNUM[i] : 0;
+        } else {
+            // kanji dictionary page (0x40d890): flat [scroll..scroll+96)
+            int off = ne_scroll % nd::TOTAL;
+            if (off < 0) off += nd::TOTAL;
+            for (int i = 0; i < 96; i++)
+                ne_cand[i] = nd::CHARS[(off + i) % nd::TOTAL];
+        }
+    }
+
+    std::u32string ne_field_text(int f) {
+        std::string bytes;
+        for (int i = 0; i < 2; i++)
+            if (ne_buf[f][i]) {
+                bytes += (char)(ne_buf[f][i] >> 8);
+                bytes += (char)(ne_buf[f][i] & 0xff);
+            }
+        return cp932_to_utf32(bytes);
+    }
+
+    void ne_reset_default() {
+        // 取消 (0x40d548): reset to 外崎史也, state 4
+        ne_state = 4;
+        ne_buf[0][0] = 0x8a4f; ne_buf[0][1] = 0x8de8;
+        ne_buf[1][0] = 0x8e6a; ne_buf[1][1] = 0x96e7;
+    }
+
     int name_entry() {
-        if (headless) return 1;  // keep default name (？？？)
+        // Original opens with the default name pre-filled, kanji mode and
+        // the ア page (open 0x40c8d1 calls the dictionary builder 0x40d890
+        // with scroll 0). Result value is unused by start.psf (JP :MAIN).
+        if (!spr_ne_bg || !spr_ne_btn || !spr_ne_kb) {
+            // sprite fallback: keep the old text-input stub
+            sel.active = true;
+            sel.name_entry = true;
+            sel.title = utf8_to_utf32("名前を入力（姓 名） — Enterで決定");
+            sel.opts.clear();
+            SDL_StartTextInput();
+            int r = run_selector();
+            SDL_StopTextInput();
+            sel.active = false;
+            sel.name_entry = false;
+            return r;
+        }
+        ne_reset_default();
+        ne_mode = 3;
+        ne_scroll = 0;
+        ne_group = -1;
+        ne_hover_btn = ne_hover_cell = ne_hover_cand = ne_hover_arrow = -1;
+        menu_mouse_down = false;
+        ne_build_page();
+        name_ui = true;
         sel.active = true;
-        sel.name_entry = true;
-        sel.title = utf8_to_utf32("名前を入力（姓 名） — Enterで決定");
+        sel.title.clear();
         sel.opts.clear();
-        SDL_StartTextInput();
-        int r = run_selector();
-        SDL_StopTextInput();
+        if (!shot_dir.empty() && shots < 40) screenshot("nameentry");
+        int r = 1;
+        if (!headless) r = run_selector();
+        name_ui = false;
         sel.active = false;
-        sel.name_entry = false;
+        if (r == 1 && interp) {
+            // 決定 (0x40d598): store surname/given for &姓&/&名&
+            interp->surname = ne_field_text(0);
+            interp->given_name = ne_field_text(1);
+            log("name: " + utf32_to_utf8(interp->surname) + " " +
+                utf32_to_utf8(interp->given_name));
+        }
         return r;
     }
 
@@ -300,8 +515,13 @@ struct GameHost : Host {
             SDL_Rect dst{0, 0, W, H};
             SDL_BlitScaled(bg, nullptr, frame, &dst);
         }
-        if (!nvl.empty()) draw_nvl();
+        if (!nvl.empty() && !text_hidden) draw_nvl();
         if (sel.active) draw_selector();
+        // No toolbar over the main menu / system screens: the original title
+        // capture has none (the toolbar setting is chosen by WM 11 *after*
+        // the menu).
+        if (show_toolbar && !sprite_menu && !sys_screen && !name_ui)
+            draw_toolbar();   // topmost, like the child window
     }
 
     // load sf-001/sf-002 ("CLICK" banners) from system.fgf, green (0,128,0)
@@ -325,11 +545,69 @@ struct GameHost : Host {
             SDL_SetColorKey(s, SDL_TRUE, SDL_MapRGB(s->format, 0, 128, 0));
             spr_click[i] = s;
         }
+        // toolbar: sf-006 base bar (opaque) + sf-005 button cells (white key).
+        // Sheet geometry from the CToolbarWindow paint loop (0x412e10):
+        // cell i normal at (0, i*48), pressed at (0, i*48+24), 145x24 each.
+        const FGFEntry* e6 = system_fgf.find("sf-006.bmp");
+        const FGFEntry* e5 = system_fgf.find("sf-005.bmp");
+        auto load_bmp = [&](const FGFEntry* e, bool key_white) -> SDL_Surface* {
+            if (!e) return nullptr;
+            std::vector<uint8_t> data = system_fgf.read(*e);
+            BmpImage img;
+            if (!img.load(data.data(), data.size())) return nullptr;
+            SDL_Surface* s = SDL_CreateRGBSurfaceWithFormat(
+                0, img.width(), img.height(), 32, SDL_PIXELFORMAT_ARGB8888);
+            if (!s) return nullptr;
+            SDL_LockSurface(s);
+            std::memcpy(s->pixels, img.rgba.data(),
+                        (size_t)img.width() * img.height() * 4);
+            SDL_UnlockSurface(s);
+            if (key_white)
+                SDL_SetColorKey(s, SDL_TRUE, SDL_MapRGB(s->format, 255, 255, 255));
+            return s;
+        };
+        spr_tb_face = load_bmp(e6, false);
+        spr_tb_cells = load_bmp(e5, true);
         if (spr_click[0]) log("ui: sf-001/sf-002 click indicator loaded");
+        if (spr_tb_face && spr_tb_cells) log("ui: toolbar sf-005/sf-006 loaded");
+        // main menu (window type 10, ctor 0x4047f0): sf-003 background +
+        // sf-004 button sheet — both opaque, no color key
+        spr_menu_bg = load_bmp(system_fgf.find("sf-003.bmp"), false);
+        spr_menu_cells = load_bmp(system_fgf.find("sf-004.bmp"), false);
+        if (spr_menu_bg && spr_menu_cells)
+            log("ui: main menu sf-003/sf-004 loaded");
+        // system screens (types 12..15): backgrounds + 戻る button sheets
+        const char* bg_names[4] = {"sf-013.bmp", "sf-017.bmp", "sf-020.bmp",
+                                   "sf-029.bmp"};
+        const char* btn_names[4] = {nullptr, "sf-019.bmp", "sf-028.bmp",
+                                    "sf-030.bmp"};
+        int loaded = 0;
+        for (int i = 0; i < 4; i++) {
+            spr_sys_bg[i] = load_bmp(system_fgf.find(bg_names[i]), false);
+            spr_sys_btn[i] =
+                btn_names[i] ? load_bmp(system_fgf.find(btn_names[i]), false)
+                             : nullptr;
+            if (spr_sys_bg[i]) loaded++;
+        }
+        if (loaded)
+            log("ui: system screens sf-013/017/020/029 loaded (" +
+                std::to_string(loaded) + "/4)");
+        // name-entry screen (type 6): sf-007 bg, sf-008/009 buttons,
+        // sf-010 arrows, sf-011/012/027 reading grid
+        spr_ne_bg = load_bmp(system_fgf.find("sf-007.bmp"), false);
+        spr_ne_btn = load_bmp(system_fgf.find("sf-008.bmp"), false);
+        spr_ne_btn_hi = load_bmp(system_fgf.find("sf-009.bmp"), false);
+        spr_ne_arrow = load_bmp(system_fgf.find("sf-010.bmp"), false);
+        spr_ne_kb = load_bmp(system_fgf.find("sf-011.bmp"), false);
+        spr_ne_kb_hi = load_bmp(system_fgf.find("sf-012.bmp"), false);
+        spr_ne_kb_red = load_bmp(system_fgf.find("sf-027.bmp"), false);
+        if (spr_ne_bg && spr_ne_btn && spr_ne_kb)
+            log("ui: name entry sf-007..012/027 loaded");
     }
 
-    void blit_glyph(const Font::Glyph& g, int px, int py, uint32_t color) {
-        const uint8_t* atlas = font.atlas_data();
+    void blit_glyph(Font& f, const Font::Glyph& g, int px, int py,
+                    uint32_t color) {
+        const uint8_t* atlas = f.atlas_data();
         uint32_t* dst = (uint32_t*)frame->pixels;
         int fw = frame->pitch / 4;
         for (int y = 0; y < g.h; y++) {
@@ -338,7 +616,7 @@ struct GameHost : Host {
             for (int x = 0; x < g.w; x++) {
                 int dx = px + g.x0 + x;
                 if (dx < 0 || dx >= W) continue;
-                uint8_t a = atlas[(size_t)(g.ay + y) * font.atlas_w() + g.ax + x];
+                uint8_t a = atlas[(size_t)(g.ay + y) * f.atlas_w() + g.ax + x];
                 if (!a) continue;
                 uint32_t bgpix = dst[dy * fw + dx];
                 uint32_t br = (bgpix >> 16) & 0xFF, bgg = (bgpix >> 8) & 0xFF, bb = bgpix & 0xFF;
@@ -351,14 +629,22 @@ struct GameHost : Host {
             }
         }
     }
+    void blit_glyph(const Font::Glyph& g, int px, int py, uint32_t color) {
+        blit_glyph(font, g, px, py, color);
+    }
 
-    void draw_text(int x, int y, const std::u32string& s, uint32_t color) {
+    void draw_text(Font& f, int x, int y, const std::u32string& s,
+                   uint32_t color) {
         int cx = x;
         for (char32_t c : s) {
-            const Font::Glyph* g = font.glyph(c);
-            if (g) blit_glyph(*g, cx, y, color);
-            cx += font.char_advance(c);
+            const Font::Glyph* g = f.glyph(c);
+            if (g) blit_glyph(f, *g, cx, y, color);
+            cx += f.char_advance(c);
         }
+    }
+
+    void draw_text(int x, int y, const std::u32string& s, uint32_t color) {
+        draw_text(font, x, y, s, color);
     }
 
     void fill_rect_alpha(const SDL_Rect& r, uint32_t rgba) {
@@ -393,6 +679,7 @@ struct GameHost : Host {
         fill_rect_alpha({0, 0, W, H}, SDL_MapRGBA(frame->format, 0, 0, 10, NVL_DIM_ALPHA));
         uint32_t white = SDL_MapRGBA(frame->format, 255, 255, 255, 255);
         int pitch = font.line_height();
+        int last_pen_x = -1, last_line_y = 0;
         for (size_t i = 0; i < nvl.size(); i++) {
             int baseline = NVL_BASELINE0 + (int)i * pitch;
             int x = NVL_MARGIN_L;
@@ -403,19 +690,177 @@ struct GameHost : Host {
                 if (x < NVL_MARGIN_L) x = NVL_MARGIN_L;
             }
             draw_text_outlined(x, baseline, nvl[i].text, white);
+            // pen position after the last glyph = where the original puts the
+            // wait indicator (script window 0x40fac0/0x40fc20: x = margin +
+            // col*charW, y = margin + row*charH — i.e. right after the text
+            // cursor of the current line)
+            int pen = x;
+            for (char32_t c : nvl[i].text) pen += font.char_advance(c);
+            last_pen_x = pen;
+            last_line_y = baseline;
         }
-        // "click to continue" — sf-001/sf-002 banner (original 1998 release
-        // UI sprites), blinking at the bottom center
-        if (spr_click[0] || spr_click[1]) {
-            SDL_Surface* s = spr_click[(SDL_GetTicks() / 400) % 2];
-            if (s) {
-                SDL_Rect dst{(W - s->w) / 2, H - s->h - 10, s->w, s->h};
-                SDL_BlitSurface(s, nullptr, frame, &dst);
+        // wait indicator: sf-001 (CLICK) while the page still has room,
+        // sf-002 (paper sheet) when the page is full — drawn as a 26x26
+        // cell right after the last line, blinking (the original toggles it
+        // every 10 WM_TIMER ticks, 0x40e97e/0x40e9a8). Hidden together with
+        // the text window by the toolbar x button (flag 0xd24).
+        if (waiting_click && !text_hidden && last_pen_x >= 0 &&
+            (spr_click[0] || spr_click[1])) {
+            bool blink_on = headless || (SDL_GetTicks() / 500) % 2 == 0;
+            if (blink_on) {
+                // TL wait -> sf-001 (CLICK); TP wait / page overflow ->
+                // sf-002 (paper) — the original's script-window states 2/3
+                // vs 4/5 (0x40fa40 / 0x40fbc0)
+                SDL_Surface* s = spr_click[wait_page_end ? 1 : 0];
+                if (s) {
+                    SDL_Rect src{0, 0, 26, 26};
+                    // vertical: the box top sits on the text row's glyph top,
+                    // not on the baseline — measured on the PC reference:
+                    // line 0 (baseline 31) shows the indicator at dst.y 12.5,
+                    // i.e. baseline - 19; the sprite's ink then spans the whole
+                    // row band (antenna at the glyph tops, CLICK letters at the
+                    // glyph bottoms) exactly like the original
+                    SDL_Rect dst{last_pen_x, last_line_y - 19, 26, 26};
+                    if (dst.x + 26 > W) dst.x = W - 26;   // keep on screen
+                    int blr = SDL_BlitSurface(s, &src, frame, &dst);
+                    if (getenv("FGOS_DEBUG_UI"))
+                        fprintf(stderr, "[dbg] indicator %s at (%d,%d) blit=%d s=%dx%d\n",
+                                wait_page_end ? "sf-002" : "sf-001", dst.x, dst.y, blr, s->w, s->h);
+                }
             }
         }
     }
 
+    // The four toolbar buttons: hit rects from CToolbarWindow::Create
+    // (0x412b1d): x = 30 + i*145, width 144, y 0..23 (window-local).
+    // Actions (LButtonUp dispatcher 0x412f40 jump table):
+    //   0 <<  quickload ./system/game0.sav if it exists (0x412df0)
+    //   1 <   advance: PostMessage(WM_LBUTTONDOWN) to the script window (0x412d10)
+    //   2 <>  set skip flag 0x4253d0 + advance (0x412de0) — we expose it as
+    //         an auto-mode toggle, the useful modern reading
+    //   3 x   toggle text window visibility (0x412d70, flag 0xd24)
+    int toolbar_button_at(int x, int y) const {
+        if (y < TB_Y || y >= TB_Y + 24) return -1;
+        int bx = x - TB_BTN_X0;
+        if (bx < 0 || bx >= TB_BTN_W * TB_BTNS) return -1;   // end caps inert
+        return bx / TB_BTN_W;
+    }
+
+    void draw_toolbar() {
+        if (!spr_tb_face || !spr_tb_cells) return;
+        SDL_Rect face{0, TB_Y, W, 24};
+        SDL_BlitSurface(spr_tb_face, nullptr, frame, &face);
+        for (int i = 0; i < TB_BTNS; i++) {
+            SDL_Rect src{0, i * 48 + (tb_pressed[i] ? 24 : 0), TB_BTN_W, 24};
+            SDL_Rect dst{TB_BTN_X0 + i * TB_BTN_W, TB_Y, TB_BTN_W, 24};
+            SDL_BlitSurface(spr_tb_cells, &src, frame, &dst);
+        }
+    }
+
     void draw_selector() {
+        if (sprite_menu) {
+            // Main menu (window type 10): opaque sf-003 art covers the frame,
+            // then six 160x24 cells from sf-004 (normal row y=i*48, selected
+            // row y=i*48+24 when hovered, exactly like the 0x404ff0 loop).
+            if (spr_menu_bg) {
+                SDL_Rect dst{0, 0, W, H};
+                SDL_BlitSurface(spr_menu_bg, nullptr, frame, &dst);
+            }
+            if (spr_menu_cells) {
+                for (int i = 0; i < MM_N; i++) {
+                    SDL_Rect src{0, i * 48 + (i == sel.sel ? 24 : 0), MM_W, MM_H};
+                    SDL_Rect dst{MM_X, MM_Y0 + i * MM_H, MM_W, MM_H};
+                    SDL_BlitSurface(spr_menu_cells, &src, frame, &dst);
+                }
+            }
+            return;
+        }
+        if (sys_screen) {
+            // System screen (types 12..15): opaque background, then the
+            // タイトルに戻る button at (240, 382) for types 13..15 (paint
+            // 0x41114a: 160x24 from the sheet, pressed = second row).
+            int i = sys_screen - 12;
+            if (spr_sys_bg[i]) {
+                SDL_Rect dst{0, 0, W, H};
+                SDL_BlitSurface(spr_sys_bg[i], nullptr, frame, &dst);
+            }
+            if (spr_sys_btn[i]) {
+                SDL_Rect src{0, sys_btn_on ? 24 : 0, SB_W, SB_H};
+                SDL_Rect dst{SB_X, SB_Y, SB_W, SB_H};
+                SDL_BlitSurface(spr_sys_btn[i], &src, frame, &dst);
+            }
+            return;
+        }
+        if (name_ui) {
+            // Name entry (type 6). bg + button cascade + arrows + reading
+            // grid (paint 0x40cda0) + candidate/name text.
+            SDL_Rect full{0, 0, W, H};
+            SDL_BlitSurface(spr_ne_bg, nullptr, frame, &full);
+            // 7 mode buttons: normal sf-008, hovered/pressed sf-009 row i.
+            // The active input mode does NOT get a pressed look — the PC
+            // reference shows 漢字 unpressed while kanji candidates are up.
+            for (int i = 0; i < 7; i++) {
+                bool hi = (i == ne_hover_btn);
+                SDL_Surface* s = hi ? spr_ne_btn_hi : spr_ne_btn;
+                if (!s) continue;
+                SDL_Rect src{0, i * 24, 100, 24};
+                SDL_Rect dst{NE_BTN_RECT[i][0], NE_BTN_RECT[i][1], 100, 24};
+                SDL_BlitSurface(s, &src, frame, &dst);
+            }
+            // page arrows from sf-010 (40x180 sheet, six 30x30 rows):
+            // rows 0/30 = up arrow normal/dark(hover), rows 90/120 = down
+            // arrow normal/dark(hover); rows 60/150 are red-bodied variants
+            // the reference does not use on this screen.
+            for (int a = 0; a < 2; a++) {
+                if (!spr_ne_arrow) break;
+                int cell_y = a == 0 ? (ne_hover_arrow == 0 ? 120 : 90)
+                                    : (ne_hover_arrow == 1 ? 30 : 0);
+                SDL_Rect src{0, cell_y, 30, 30};
+                SDL_Rect dst{NE_ARROW_RECT[a][0], NE_ARROW_RECT[a][1], 30, 30};
+                SDL_BlitSurface(spr_ne_arrow, &src, frame, &dst);
+            }
+            // 50-cell reading grid: m = 10*row + col (col left->right);
+            // red = selected group, blink = hover, else normal
+            for (int m = 0; m < 50; m++) {
+                int col = m % 10, row = m / 10;
+                SDL_Surface* s = m == ne_group     ? spr_ne_kb_red
+                                 : m == ne_hover_cell ? spr_ne_kb_hi
+                                                      : spr_ne_kb;
+                if (!s) continue;
+                SDL_Rect src{col * 30, row * 30, 30, 30};
+                SDL_Rect dst{NE_GRID_X + col * 30, NE_GRID_Y + row * 30, 30,
+                             30};
+                SDL_BlitSurface(s, &src, frame, &dst);
+            }
+            // name text: one bold 20px glyph per widget cell (reference:
+            // fixed cells at x 155/298, ink y 70..86) + blinking cursor
+            uint32_t white = SDL_MapRGBA(frame->format, 255, 255, 255, 255);
+            uint32_t yellow = SDL_MapRGBA(frame->format, 255, 220, 60, 255);
+            for (int f = 0; f < 2; f++) {
+                std::u32string txt = ne_field_text(f);
+                for (size_t i = 0; i < txt.size(); i++)
+                    draw_text(font_small, NE_NAME_X[f] + (int)i * NE_NAME_CELL,
+                              NE_NAME_Y, std::u32string(1, txt[i]), white);
+                if (ne_state / 2 == f && (SDL_GetTicks() / 400) % 2 == 0)
+                    draw_text(font_small,
+                              NE_NAME_X[f] + (int)txt.size() * NE_NAME_CELL,
+                              NE_NAME_Y, utf8_to_utf32("▁"), white);
+            }
+            // candidate window: 16x6 bold 20px cells (widget color 0xffffff;
+            // reference glyphs 18.4px wide, ink rows at 133+20k)
+            for (int i = 0; i < 96; i++) {
+                uint16_t c = ne_cand[i];
+                if (!c) continue;
+                char b[2] = {(char)(c >> 8), (char)(c & 0xff)};
+                std::u32string t = cp932_to_utf32(b, 2);
+                if (t.empty()) continue;
+                int cx = NE_CAND_X + (i % 16) * NE_CCELL;
+                int cy = NE_CAND_Y + (i / 16) * NE_CCELL + 19;
+                draw_text(font_cand, cx, cy, t,
+                          i == ne_hover_cand ? yellow : white);
+            }
+            return;
+        }
         fill_rect_alpha({0, 0, W, H}, SDL_MapRGBA(frame->format, 0, 0, 0, 120));
         uint32_t white = SDL_MapRGBA(frame->format, 255, 255, 255, 255);
         uint32_t yellow = SDL_MapRGBA(frame->format, 255, 220, 60, 255);
@@ -470,12 +915,26 @@ struct GameHost : Host {
 
     // ---------------- selector event loop (blocks until chosen) ------------
     int run_selector() {
-        if (headless) return sel.sel + 1;
+        if (headless) return sprite_menu ? 1 : sel.sel + 1;
         for (;;) {
             present();
             SDL_Event e;
             while (SDL_PollEvent(&e)) {
-                if (e.type == SDL_QUIT) return sel.sel + 1;
+                if (e.type == SDL_QUIT) return sprite_menu ? MM_N : sel.sel + 1;
+                if (e.type == SDL_KEYDOWN && sprite_menu) {
+                    // image menu: cycle the six hit rects, Enter picks
+                    // (mouse-only in the original; keys are a port convenience)
+                    SDL_Keysym k = e.key.keysym;
+                    if (k.sym == SDLK_UP)
+                        sel.sel = sel.sel < 0 ? MM_N - 1 : (sel.sel + MM_N - 1) % MM_N;
+                    else if (k.sym == SDLK_DOWN)
+                        sel.sel = sel.sel < 0 ? 0 : (sel.sel + 1) % MM_N;
+                    else if ((k.sym == SDLK_RETURN || k.sym == SDLK_KP_ENTER ||
+                              k.sym == SDLK_SPACE) && sel.sel >= 0)
+                        return sel.sel + 1;
+                    else if (k.sym == SDLK_ESCAPE) return MM_N;  // ゲーム終了
+                    continue;
+                }
                 if (e.type == SDL_KEYDOWN) {
                     SDL_Keysym k = e.key.keysym;
                     if (sel.name_entry) {
@@ -497,6 +956,177 @@ struct GameHost : Host {
                 }
                 if (e.type == SDL_TEXTINPUT && sel.name_entry) {
                     sel.input_utf8 += e.text.text;
+                }
+                // ---- main menu: press-style hover, exactly like the
+                // original (WM_MOUSEMOVE 0x4050d0 highlights only while the
+                // button is held; WM_LBUTTONDOWN 0x405080 highlights the item
+                // under the cursor unconditionally; WM_LBUTTONUP 0x405130
+                // activates the item whose state is set).
+                if (e.type == SDL_MOUSEMOTION && sprite_menu) {
+                    bool inside =
+                        e.motion.x >= MM_X && e.motion.x < MM_X + MM_W &&
+                        e.motion.y >= MM_Y0 && e.motion.y < MM_Y0 + MM_H * MM_N;
+                    sel.sel = (inside && menu_mouse_down)
+                                  ? (e.motion.y - MM_Y0) / MM_H
+                                  : -1;
+                }
+                if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1 &&
+                    sprite_menu) {
+                    menu_mouse_down = true;
+                    if (e.button.x >= MM_X && e.button.x < MM_X + MM_W &&
+                        e.button.y >= MM_Y0 && e.button.y < MM_Y0 + MM_H * MM_N)
+                        sel.sel = (e.button.y - MM_Y0) / MM_H;
+                }
+                if (e.type == SDL_MOUSEBUTTONUP && e.button.button == 1 &&
+                    sprite_menu) {
+                    menu_mouse_down = false;
+                    if (sel.sel >= 0) return sel.sel + 1;
+                }
+                // ---- system screens: the 戻る button closes (types 13..15);
+                // type 12 has no button — ESC closes.
+                if (e.type == SDL_MOUSEMOTION && sys_screen) {
+                    bool inside = e.motion.x >= SB_X && e.motion.x < SB_X + SB_W &&
+                                  e.motion.y >= SB_Y && e.motion.y < SB_Y + SB_H;
+                    sys_btn_on = menu_mouse_down && inside;
+                }
+                if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1 &&
+                    sys_screen) {
+                    menu_mouse_down = true;
+                    sys_btn_on = e.button.x >= SB_X && e.button.x < SB_X + SB_W &&
+                                  e.button.y >= SB_Y && e.button.y < SB_Y + SB_H;
+                }
+                if (e.type == SDL_MOUSEBUTTONUP && e.button.button == 1 &&
+                    sys_screen) {
+                    bool was_on = sys_btn_on;
+                    menu_mouse_down = false;
+                    sys_btn_on = false;
+                    if (was_on) return 1;
+                }
+                if (e.type == SDL_KEYDOWN && sys_screen) {
+                    // system screens: ESC closes, no other key actions
+                    if (e.key.keysym.sym == SDLK_ESCAPE) return 1;
+                    continue;
+                }
+                // ---- name entry (CTextWindow): press-style hover like
+                // the rest (0x40d284/0x40d301 read the [+0xe0] flag);
+                // release activates the hovered element.
+                if (e.type == SDL_MOUSEMOTION && name_ui) {
+                    int x = e.motion.x, y = e.motion.y;
+                    bool held = menu_mouse_down;
+                    auto btn = [&](int i) {
+                        return held && x >= NE_BTN_RECT[i][0] &&
+                               x < NE_BTN_RECT[i][2] && y >= NE_BTN_RECT[i][1] &&
+                               y < NE_BTN_RECT[i][3];
+                    };
+                    ne_hover_btn = -1;
+                    for (int i = 0; i < 7; i++)
+                        if (btn(i)) ne_hover_btn = i;
+                    ne_hover_arrow =
+                        (held && x >= 18 && x < 48 && y >= NE_ARROW_RECT[0][1] &&
+                         y < NE_ARROW_RECT[0][3])
+                            ? 0
+                        : (held && x >= 18 && x < 48 &&
+                               y >= NE_ARROW_RECT[1][1] &&
+                               y < NE_ARROW_RECT[1][3])
+                            ? 1
+                            : -1;
+                    ne_hover_cell =
+                        (held && x >= NE_GRID_X &&
+                         x < NE_GRID_X + 10 * NE_CELL && y >= NE_GRID_Y &&
+                         y < NE_GRID_Y + 5 * NE_CELL)
+                            ? (y - NE_GRID_Y) / NE_CELL * 10 +
+                                  (x - NE_GRID_X) / NE_CELL
+                            : -1;
+                    ne_hover_cand =
+                        (held && x >= NE_CAND_X &&
+                         x < NE_CAND_X + 16 * NE_CCELL && y >= NE_CAND_Y &&
+                         y < NE_CAND_Y + 6 * NE_CCELL)
+                            ? (y - NE_CAND_Y) / NE_CCELL * 16 +
+                                  (x - NE_CAND_X) / NE_CCELL
+                            : -1;
+                }
+                if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1 &&
+                    name_ui) {
+                    menu_mouse_down = true;
+                    int x = e.button.x, y = e.button.y;
+                    ne_hover_btn = ne_hover_arrow = ne_hover_cell =
+                        ne_hover_cand = -1;
+                    for (int i = 0; i < 7; i++)
+                        if (x >= NE_BTN_RECT[i][0] && x < NE_BTN_RECT[i][2] &&
+                            y >= NE_BTN_RECT[i][1] && y < NE_BTN_RECT[i][3])
+                            ne_hover_btn = i;
+                    if (x >= 18 && x < 48) {
+                        if (y >= NE_ARROW_RECT[0][1] && y < NE_ARROW_RECT[0][3])
+                            ne_hover_arrow = 0;
+                        if (y >= NE_ARROW_RECT[1][1] && y < NE_ARROW_RECT[1][3])
+                            ne_hover_arrow = 1;
+                    }
+                    if (x >= NE_GRID_X && x < NE_GRID_X + 10 * NE_CELL &&
+                        y >= NE_GRID_Y && y < NE_GRID_Y + 5 * NE_CELL)
+                        ne_hover_cell = (y - NE_GRID_Y) / NE_CELL * 10 +
+                                        (x - NE_GRID_X) / NE_CELL;
+                    if (x >= NE_CAND_X && x < NE_CAND_X + 16 * NE_CCELL &&
+                        y >= NE_CAND_Y && y < NE_CAND_Y + 6 * NE_CCELL)
+                        ne_hover_cand = (y - NE_CAND_Y) / NE_CCELL * 16 +
+                                        (x - NE_CAND_X) / NE_CCELL;
+                }
+                if (e.type == SDL_MOUSEBUTTONUP && e.button.button == 1 &&
+                    name_ui) {
+                    int b = ne_hover_btn, cell = ne_hover_cell,
+                        cand = ne_hover_cand, arr = ne_hover_arrow;
+                    menu_mouse_down = false;
+                    ne_hover_btn = ne_hover_arrow = -1;
+                    // hovers stay for the candidate/grid to pick the char
+                    ne_hover_cell = ne_hover_cand = -1;
+                    if (b == 0 || b == 1 || b == 2 || b == 3) {
+                        ne_mode = b;              // 平仮名/片仮名/英数字/漢字
+                        ne_scroll = 0;
+                        ne_build_page();
+                    } else if (b == 4) {
+                        // 後退: delete the last entered char (0x40d48e)
+                        if (ne_state > 0) {
+                            ne_state--;
+                            ne_buf[ne_state / 2][ne_state % 2] = 0;
+                        }
+                    } else if (b == 5) {
+                        ne_reset_default();        // 取消
+                    } else if (b == 6) {
+                        // 決定: both fields must be non-empty (0x40d598
+                        // refuses when a length is 0)
+                        if (ne_buf[0][0] && ne_buf[1][0]) return 1;
+                    } else if (arr == 0) {
+                        ne_scroll += 96;           // next page (0x40d3e0)
+                        ne_build_page();
+                    } else if (arr == 1) {
+                        ne_scroll -= 96;           // prev page (0x40d407)
+                        ne_build_page();
+                    } else if (cell >= 0) {
+                        // reading cell -> group page (0x40d6c9):
+                        // group = row + 5*(9-col) in gojuon order
+                        int group = cell / 10 + 5 * (9 - cell % 10);
+                        if (nd::GROUP_OFF[group] != nd::GROUP_OFF[group + 1]) {
+                            ne_group = cell;
+                            ne_scroll = nd::GROUP_OFF[group];
+                            ne_build_page();
+                        }
+                    } else if (cand >= 0 && ne_cand[cand] && ne_state < 4) {
+                        ne_buf[ne_state / 2][ne_state % 2] = ne_cand[cand];
+                        ne_state++;
+                    }
+                    continue;
+                }
+                if (e.type == SDL_KEYDOWN && name_ui) {
+                    SDL_Keycode k = e.key.keysym.sym;
+                    // port convenience: Enter = 決定, ESC = confirm default
+                    if ((k == SDLK_RETURN || k == SDLK_KP_ENTER) &&
+                        ne_buf[0][0] && ne_buf[1][0])
+                        return 1;
+                    if (k == SDLK_ESCAPE) return 1;
+                    if (k == SDLK_BACKSPACE && ne_state > 0) {
+                        ne_state--;
+                        ne_buf[ne_state / 2][ne_state % 2] = 0;
+                    }
+                    continue;
                 }
                 if (e.type == SDL_MOUSEMOTION && !sel.opts.empty()) {
                     int line_h = font.line_height() + 12;
@@ -566,10 +1196,34 @@ static bool find_font(const std::string& arg, std::string& out) {
     return false;
 }
 
+static bool find_gothic_font(std::string& out) {
+    // The name-entry candidate table uses a sans (gothic) face in the PC
+    // reference — uniform ~2px strokes, unlike the serif mincho elsewhere.
+    // IPA Gothic is bundled in engine/assets like ipam.ttf.
+    const std::string exed = exe_dir();
+    const std::string candidates[] = {
+        exed + "assets/ipag.ttf",
+        exed + "../engine/assets/ipag.ttf",
+        exed + "../assets/ipag.ttf",
+        "assets/ipag.ttf",
+        "engine/assets/ipag.ttf",
+        "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
+        "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "C:/Windows/Fonts/msgothic.ttc",
+    };
+    const char* env = std::getenv("FGOS_FONT_GOTHIC");
+    if (env && file_exists(env)) { out = env; return true; }
+    for (const auto& c : candidates)
+        if (file_exists(c)) { out = c; return true; }
+    return false;
+}
+
 int main(int argc, char** argv) {
     std::string game_dir = "SadisticMedicine", font_arg, shot_dir, surname_arg, given_arg;
     std::string entry_arg = "start", dialect_arg = "auto", enc_arg = "auto";
-    int headless_clicks = 0, scale = 1, delay_ms = 0;
+    int headless_clicks = 0, scale = 1, delay_ms = 0, menu_choice = 0;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -582,12 +1236,16 @@ int main(int argc, char** argv) {
         else if (a == "--given") given_arg = next();
         else if (a == "--delay") delay_ms = std::atoi(next().c_str());
         else if (a == "--entry") entry_arg = next();
+        else if (a == "--menu-choice") menu_choice = std::atoi(next().c_str());
         else if (a == "--dialect") dialect_arg = next();   // auto|fgos|cc
         else if (a == "--encoding") enc_arg = next();      // auto|cp932|cp1251
         else if (a == "--help") {
             std::printf("fgos [--gamedir DIR] [--entry NAME] [--dialect auto|fgos|cc] "
                         "[--encoding auto|cp932|cp1251] [--font TTF] [--headless N] "
-                        "[--scale N] [--screenshot-dir DIR] [--surname X] [--given Y] [--delay ms]\n");
+                        "[--scale N] [--screenshot-dir DIR] [--surname X] [--given Y] [--delay ms] "
+                        "[--menu-choice 1-6]\n"
+                        "  --menu-choice: headless only — first main-menu pick\n"
+                        "  (2=load 3=omake 4=config 5=help) to smoke-test screens\n");
             return 0;
         }
     }
@@ -601,6 +1259,7 @@ int main(int argc, char** argv) {
     GameHost host;
     host.game_dir = game_dir;
     host.headless = headless_clicks > 0;
+    host.menu_choice = menu_choice;
     host.autoplay_delay_ms = delay_ms;
     host.shot_dir = shot_dir.empty() ? (host.headless ? "shots" : "") : shot_dir;
     if (!host.shot_dir.empty()) {
@@ -638,6 +1297,9 @@ int main(int argc, char** argv) {
                                            SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
         if (!host.renderer)
             host.renderer = SDL_CreateRenderer(host.window, -1, SDL_RENDERER_SOFTWARE);
+        // logical 640x480: render scale + mouse coords stay in game space
+        // (the toolbar hit-test and the selector need unscaled coordinates)
+        if (host.renderer) SDL_RenderSetLogicalSize(host.renderer, W, H);
     }
 
     // game data (event.fgf is an FGOS asset; CC graphics live in PackPlus
@@ -674,6 +1336,15 @@ int main(int argc, char** argv) {
     host.audio.init();
 
     Interpreter interp(host);
+    host.interp = &interp;   // name entry (WM 6) commits &姓&/&名& directly
+    host.font_small.load(font_path, 18.0f, 20, Font::RENDER_BOLD);  // name entry
+    {   // candidate table: gothic (the reference uses a sans face there);
+        // fall back to the mincho font in crisp mode if no gothic is found
+        std::string gothic;
+        if (!find_gothic_font(gothic)) gothic = font_path;
+        if (!host.font_cand.load(gothic, 18.0f, 20, Font::RENDER_CRISP))
+            host.font_cand.load(font_path, 18.0f, 20, Font::RENDER_CRISP);
+    }
     if (!surname_arg.empty()) interp.surname = utf8_to_utf32(surname_arg);
     if (!given_arg.empty()) interp.given_name = utf8_to_utf32(given_arg);
     if (!interp.boot(game_dir, entry_arg, dialect, enc)) {
@@ -684,6 +1355,7 @@ int main(int argc, char** argv) {
     std::printf("fgos: dialect: %s (entry %s, encoding %s)\n",
                 interp.dialect() == Dialect::CC ? "Cross Channel" : "FGOS",
                 interp.current_file().c_str(), enc_arg.c_str());
+    host.show_toolbar = interp.dialect() != Dialect::CC;   // FGOS-only UI
 
     // ---- main loop ----
     if (host.headless) {
@@ -694,10 +1366,14 @@ int main(int argc, char** argv) {
             r = interp.step();
             if (r == StepResult::Ended) break;
             if (r == StepResult::WaitClick) {
+                host.waiting_click = true;   // indicator visible in shots
+                host.wait_page_end = interp.wait_page_end();
                 if (clicks == 0) host.screenshot("first_text");
                 else if (clicks < 12) host.screenshot("wait");  // NVL accumulation sequence
                 clicks++;
                 if (host.autoplay_delay_ms) SDL_Delay(host.autoplay_delay_ms);
+            } else {
+                host.waiting_click = false;
             }
         }
         host.present();
@@ -713,12 +1389,18 @@ int main(int argc, char** argv) {
     for (;;) {
         if (r == StepResult::Ended) break;
         if (r == StepResult::Continue) {
+            host.waiting_click = false;
             r = interp.step();
             continue;
         }
         // WaitClick: render and pump until click
+        host.waiting_click = true;
+        host.wait_page_end = interp.wait_page_end();
+        if (host.auto_mode && host.auto_wait_start == 0)
+            host.auto_wait_start = SDL_GetTicks();
         host.present();
-        bool advanced = false;
+        bool advanced = host.auto_mode &&
+                        SDL_GetTicks() - host.auto_wait_start > 1200;
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_QUIT) { return 0; }
@@ -728,9 +1410,43 @@ int main(int argc, char** argv) {
                 if (k.sym == SDLK_RETURN || k.sym == SDLK_SPACE || k.sym == SDLK_KP_ENTER)
                     advanced = true;
             }
-            if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1) advanced = true;
+            if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1) {
+                int btn = host.toolbar_button_at(e.button.x, e.button.y);
+                if (btn >= 0) host.tb_pressed[btn] = true;
+                else advanced = true;
+            }
+            if (e.type == SDL_MOUSEBUTTONUP && e.button.button == 1) {
+                int btn = host.toolbar_button_at(e.button.x, e.button.y);
+                if (btn >= 0 && host.tb_pressed[btn]) {
+                    // fire only if still released inside the same button,
+                    // like the original hit-test (states []510 + rects)
+                    host.tb_pressed[btn] = false;
+                    switch (btn) {
+                    case 0:  // << quickload (no save system yet: the original
+                             // is a no-op without ./system/game0.sav too)
+                        host.log("toolbar: quickload — no ./system/game0.sav "
+                                 "(save/load: roadmap)");
+                        break;
+                    case 1:  // < advance
+                        advanced = true;
+                        break;
+                    case 2:  // <> auto mode
+                        host.auto_mode = !host.auto_mode;
+                        host.log(host.auto_mode
+                                     ? "toolbar: auto mode ON"
+                                     : "toolbar: auto mode OFF");
+                        break;
+                    case 3:  // x hide/show the text window (view the CG)
+                        host.text_hidden = !host.text_hidden;
+                        break;
+                    }
+                } else {
+                    for (int i = 0; i < 4; i++) host.tb_pressed[i] = false;
+                }
+            }
         }
         if (advanced) {
+            host.auto_wait_start = 0;
             r = interp.step();
         } else {
             SDL_Delay(10);

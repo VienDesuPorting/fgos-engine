@@ -1,21 +1,26 @@
 # fgos-engine
 
-Реверс-инжиниринг и повторная реализация движка **FGOS** (FlyingShine GOS) на
-**C++17 / SDL2**. Первая цель — запуск новеллы **Sadistic Medicine** (1998) на
-Linux; задел на Android (см. «Портабельность»).
+Реверс-инжиниринг и повторная реализация движков визуальных новелл
+FlyingShine на **C++17 / SDL2**. Один интерпретатор — два диалекта:
 
-Статус: **скелет движка запускает игру** — main menu → сценарий → текст → CG →
-выборы. Текстовый режим — **NVL** (накопление строк в окне из 13 строк,
-затемнение экрана, индикатор «CLICK»), сверен с эталоном VNDB (скриншоты
-Plus-релиза 2000 г.; наш дамп — оригинал 1998, см. `docs/FORMATS.md` §1
-«Релизы»). Шрифт текста — **IPA Mincho** (оригинал печатал системным
-ＭＳ 明朝 — см. §3.2.2). Headless-прогон проходит 17 скриптов от `start`
-до поздних сцен.
+- **FGOS** — *Sadistic Medicine* (1998): скелет запускает игру целиком —
+  main menu → сценарий → текст → CG → выборы;
+- **Cross†Channel** (2003, FlyingShine) — прямое родство кодовых баз
+  подтверждено (наследие языка сценариев FGOS при переписанной кодовой
+  базе): движок играет сценарии оригинала (CP932) и с русским переводом
+  (CP1251, патч russcr), контейнер `.pd` распаковывается **и упаковывается**
+  с байт-идентичным round-trip.
 
+Форматы и карта движка —
+[docs/FORMATS.md](docs/FORMATS.md).
+
+![титульный экран](docs/img/00_title_menu.png)
 ![первая сцена](docs/img/01_first_scene.png)
 ![сцена с CG](docs/img/05_scene.png)
 
 ## Что уже работает
+
+### FGOS (Sadistic Medicine)
 
 | Подсистема | Статус |
 |---|---|
@@ -24,18 +29,36 @@ Plus-релиза 2000 г.; наш дамп — оригинал 1998, см. `do
 | Мёртвые команды (TTL/RL/CO/WPS/FLOG…) — пропуск, как в оригинале | ✅ |
 | `.fgf` — чтение архива, извлечение BMP (8/24 бита) | ✅ |
 | Текст: CP932→UTF-32 по таблице, рендер через stb_truetype, перенос строк с кинсоку | ✅ |
-| NVL-окно по эталону: накопление строк (≤13), затемнение ~40%, белый текст 23px/30px минчо с обводкой (IPA Mincho), индикатор sf-001/002 из system.fgf | ✅ |
+| NVL-окно по эталону: ≤13 строк, затемнение ~40%, IPA Mincho 23/30px с обводкой | ✅ |
+| Индикаторы ожидания: sf-001 «CLICK» после строки (TL), sf-002 «лист» на TP/конце страницы, мигание | ✅ |
+| Панель инструментов (CToolbarWindow): sf-006+sf-005, кнопки ◀◀/◀/◀▶/✕ — advance, авто-режим, скрытие текста | ✅ (quicksave — roadmap) |
 | Подстановка имени игрока `&姓&`/`&名&` | ✅ |
-| Звук: WAV PCM, 2-канальный микшер (BGM+SE) на SDL Audio | ✅ (без устройства — тихий режим) |
-| Главное меню, выборы (CS), селекторы WM | ✅ (упрощённый UI) |
-| Case-insensitive резолвинг имён файлов (Windows-наследие) | ✅ |
-| Видео (MVP → avi), сейвы, экраны из system.fgf | ⬜ roadmap |
-| Cross†Channel (проверка преемственности форматов) | ⬜ roadmap |
+| Ввод имени (WM 6): IME-экран на спрайтах — сетка чтений 10×5, словарь всех 2965 L1-кандзи (извлечён из exe и сверен), клавиатуры 平仮名/片仮名/英数字, 後退/取消/決定; поля — минчо, кандидаты — готик 18px (как в PC-эталоне) | ✅ |
+| Звук: WAV PCM, софт-микшер поверх SDL Audio | ✅ (без устройства — тихий режим) |
+| Музыка: CD-DA треки `<gamedir>/CDDA/trackNN.wav` (16 дорожек эталонного диска), луп как MCI-нотификация оригинала | ✅ |
+| Главное меню (WM 10): фон sf-003 + кнопки-спрайты sf-004, подсветка только при зажатой ЛКМ (как в оригинале), титульная музыка = трек 7 | ✅ |
+| Системные экраны (WM 12–15): おまけ (плеер+галерея), 設定, ロード, 補足説明 — фоны + кнопка 「タイトルに戻る» (240,382) | ✅ (интерактив — roadmap) |
+| Выборы (CS), селекторы WM | ✅ (упрощённый UI) |
+| Видео (MVP → avi), сейвы | ⬜ roadmap |
+
+### Cross†Channel
+
+| Подсистема | Статус |
+|---|---|
+| Язык `.dsf` — все 60 команд, семантика по дисассемблеру `cc.exe` | ✅ |
+| Кодировки: CP932 (оригинал) и CP1251 (русская локализация) в одном бинаре | ✅ |
+| Контейнер `.pd` (PackPlus/PackOnly) — распаковка и **упаковка**, XOR $FF по сигнатуре | ✅ |
+| Round-trip identity: распаковка → упаковка = байт-идентичный архив (сверено с эталоном AnimED) | ✅ |
+| Звук: Ogg Vorbis 44.1 кГц (stb_vorbis) в микшере, слоты CC 0=голос/1=BGM/2,3=SE | ✅ SE; голос/BGM ждут архивы |
+| SE из `se.pd` (121 ogg) играют, `SEF n` → системные звуки | ✅ SE; системные (0/109/152/153/155) ждут каталог Sound/ |
+| Прогон сцен: headless-автопрогон JP и RU (cca0003: 220 шагов/40 кликов), титульная цепочка start.dsf, выборы CSQ→$B→RET | ✅ |
+| Графика (.png-архивы), голос (voice.pd), музыка (bgm.pd), видео | ⬜ ждём данные с диска |
 
 ## Сборка
 
 Зависимости: C++17-компилятор, SDL2 (dev). Текст рендерится своим кодом
-(stb_truetype), iconv не нужен — CP932-таблица сгенерирована в исходник.
+(stb_truetype), Ogg Vorbis — своим декодером (stb_vorbis), iconv не нужен —
+CP932-таблица сгенерирована в исходник.
 
 ```bash
 # обычный Linux
@@ -43,18 +66,49 @@ cmake -B build -S engine && cmake --build build -j
 # или просто
 cd engine && make
 
-# запуск (gamedir — распакованная игра, НЕ включена в репозиторий)
+# FGOS: gamedir — распакованная игра Sadistic Medicine (не в репозитории)
 ./engine/fgos --gamedir /путь/к/SadisticMedicine
+
+# Cross†Channel: gamedir с подкаталогами script/ (распакованный script.pd)
+# и se/ (распакованный se.pd); для русской версии — файлы патча russcr в script/
+./engine/fgos --gamedir /путь/к/cc_game --entry cca0003
 
 # headless-автопрогон + скриншоты (CI/без иксов)
 ./engine/fgos --gamedir ... --headless 300 --screenshot-dir shots
 ```
 
-Опции: `--font TTF` (по умолчанию — бандл `engine/assets/ipam.ttf`, IPA Mincho:
-оригинальный движок печатал текст шрифтом ＭＳ 明朝 через GDI), `--scale N`,
-`--surname X --given Y` (имя протагониста), `--delay ms` (автопауза).
+Опции: `--font TTF` (по умолчанию — бандл `engine/assets/ipam.ttf`, IPA Mincho),
+`--scale N`, `--surname X --given Y` (имя протагониста), `--delay ms`
+(автопауза). Диалект и кодировка выбираются автоматически по содержимому
+gamedir (явно: `--dialect auto|fgos|cc`, `--encoding auto|cp932|cp1251`).
 
-## Музыка (CD-DA)
+## Данные Cross†Channel
+
+Игра лежит в архивах PackPlus-линейки (формат — FORMATS.md §10.1,
+сверен с эталонной реализацией AE - VN Tools, которую нам прислали, и
+исходной документацией Edward Keyes / insani):
+
+```
+script.pd  PackPlus  — 311 .dsf + 4 .def, XOR 0xFF          -> gamedir/script/
+se.pd      PackOnly  — 121 ogg (44100 Гц)                  -> gamedir/se/
+voice.pd / bgm.pd     — тот же контейнер (ожидаем)
+```
+
+Инструмент — `tools/cc/pd_unpack.py` (распаковка и упаковка; упакованные
+нами архивы байт-идентичны фабричным — пригодны как drop-in замена,
+например script.pd с переведёнными файлами для оригинального exe):
+
+```bash
+python3 tools/cc/pd_unpack.py script.pd game/script        # распаковка
+python3 tools/cc/pd_unpack.py --pack game/script out.pd \
+    --sig PackPlus --layout original                       # упаковка
+sh tools/cc/smoke.sh   # smoke-тест CC-конфигурации (бинарь/workdir/sdl — см. шапку)
+```
+
+Эталонные юниты AnimED сохранены в `tools/cc/reference/animed/` для
+провенанса.
+
+## Музыка (CD-DA, FGOS)
 
 Оригинальный диск — смешанный режим: трек 1 = данные (Mode2/XA, игра +
 инсталлятор), треки 2–17 = CD-DA (BGM). Команда `CDP n f` в скриптах играет
@@ -81,20 +135,26 @@ CDDA движок продолжит без музыки, отметив это 
 ## Структура
 
 ```
-docs/FORMATS.md   — полная документация форматов PSF/FGF/SAV + карта движка
-docs/img/         — скриншоты headless-прогона
-engine/src/       — движок (интерпретатор, FGF, BMP, шрифт, аудио, UI)
-engine/third_party/stb_truetype.h — public-domain растеризатор шрифтов
-tools/            — Python-инструменты реверса (fgos_tool.py и др.)
+docs/FORMATS.md   — полная документация форматов (PSF/FGF/SAV; CC: .dsf, .pd) + карта движка
+docs/img/         — скриншоты headless-прогонов
+engine/src/       — движок (интерпретатор, PSF/DSF, FGF, BMP, шрифт, аудио+Vorbis, UI)
+engine/third_party/     — stb_truetype.h, stb_vorbis.c (public domain)
+tools/            — Python-инструменты реверса (fgos_tool.py, extract_disc.py и др.)
+tools/cc/         — Cross†Channel: pd_unpack.py, smoke.sh, text_check, ogg_check,
+                    reference/animed/ (эталонные юниты AE - VN Tools)
 tools/analysis/   — карта переходов сценариев и список развилок
+tools/winmm_proxy/ — прокси winmm.dll для оригинального Fgos.exe
 ```
 
 ## Документация по форматам
 
-Вся собранная информация о движке и форматах данных — в
-[docs/FORMATS.md](docs/FORMATS.md): обфускация PSF и точные адреса в `Fgos.exe`,
-полная таблица команд с частотами, структура заголовка FGF, семантика
-переменных, загрузочная цепочка и аномалии данных.
+Вся собранная информация о движках и форматах данных — в
+[docs/FORMATS.md](docs/FORMATS.md): обфускация PSF и точные адреса в
+`Fgos.exe`, полная таблица команд с частотами, структура заголовка FGF,
+семантика переменных, загрузочная цепочка и аномалии данных; по
+Cross†Channel — §10: карта `cc.exe`, все 60 команд `.dsf` с адресами
+хендлеров, контейнер PackPlus/PackOnly с доказательством round-trip
+identity, инвентарь `se.pd` и сверка с корпусом сценариев.
 
 ## Портабельность (задел под Android)
 
@@ -103,11 +163,12 @@ tools/analysis/   — карта переходов сценариев и спи
 - CP932 → Unicode по встроенной таблице (`src/cp932_table.inc`, генерируется
   `tools/gen_cp932_table.py`) — без iconv;
 - файловый доступ через stdio + case-insensitive индекс каталогов
-  (наследование Windows-прошлого игры);
+  (наследование Windows-прошлого игр);
 - весь кадр (CG → окно текста → оверлеи) композируется в программный surface
   640×480 и заливается одной текстурой — один рендер-путь для окна, headless и
   мобильного экрана;
-- аудио — собственный микшер поверх SDL Audio Callback, без SDL_mixer.
+- аудио — собственный микшер поверх SDL Audio Callback, без SDL_mixer;
+  Ogg Vorbis — stb_vorbis (public domain), без системных кодеков.
 
 Для Android останется штатная обвязка SDL2 (Gradle + `SDLActivity`,
 [README-android.md](https://github.com/libsdl-org/SDL/blob/main/docs/README-android.md)),
@@ -117,9 +178,15 @@ tools/analysis/   — карта переходов сценариев и спи
 ## Правовое
 
 Репозиторий содержит только оригинальный код, документацию и инструменты.
-Ассеты игры (скрипты, графика, звук) защищены авторским правом и **не входят**
-в репозиторий: укажите путь к своей копии через `--gamedir`. Исключение —
-`engine/assets/ipam.ttf` (IPAfont © CITPC, лицензия IPA-1, условия в
-`engine/assets/IPA-FONT-LICENSE.txt` и `Readme_IPAfont00303.txt`).
+Ассеты игр (скрипты, графика, звук) защищены авторским правом и **не входят**
+в репозиторий: укажите путь к своей копии через `--gamedir`. Исключения:
+
+- `engine/assets/ipam.ttf`, `engine/assets/ipag.ttf` (IPAfont © CITPC,
+  лицензия IPA-1, условия в `engine/assets/IPA-FONT-LICENSE.txt` и
+  `Readme_IPAfont00303.txt`): минчо — текст/поля ввода имени, готик —
+  таблица кандидатов (как в PC-эталоне);
+- `engine/third_party/` — public domain (stb_truetype, stb_vorbis);
+- `tools/cc/reference/animed/` — юниты AE - VN Tools (© 2007-2014 WinKiller
+  Studio & Contributors), сохранены как эталон формата `.pd`.
 
 Cross†Channel и Sadistic Medicine — произведения их правообладателей.

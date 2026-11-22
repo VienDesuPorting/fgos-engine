@@ -39,7 +39,12 @@ bool BmpImage::load(const uint8_t* p, size_t n) {
             uint32_t* dst = &rgba[(size_t)y * iw];
             for (int x = 0; x < iw; x++) {
                 const uint8_t* q = row + (size_t)x * px;
-                dst[x] = 0xFF000000u | ((uint32_t)q[0] << 16) | ((uint32_t)q[1] << 8) | q[2];
+                // BMP stores B,G,R — build an ARGB8888 *value* (SDL surface
+                // semantics). We used to emit B<<16|R here, which memcpy'd
+                // into ARGB8888 surfaces as an R/B channel swap (all CG and
+                // UI sprites rendered with swapped red/blue before the fix;
+                // caught by the toolbar pixel match).
+                dst[x] = 0xFF000000u | ((uint32_t)q[2] << 16) | ((uint32_t)q[1] << 8) | q[0];
             }
         }
         return true;
@@ -51,7 +56,7 @@ bool BmpImage::load(const uint8_t* p, size_t n) {
         uint32_t pal[256];
         for (int i = 0; i < 256; i++) {
             const uint8_t* q = p + pal_off + (size_t)i * 4;
-            pal[i] = 0xFF000000u | ((uint32_t)q[0] << 16) | ((uint32_t)q[1] << 8) | q[2];
+            pal[i] = 0xFF000000u | ((uint32_t)q[2] << 16) | ((uint32_t)q[1] << 8) | q[0];
         }
         for (int y = 0; y < height; y++) {
             const uint8_t* row = p + off_bits + row_bytes * (bottom_up ? (height - 1 - y) : y);

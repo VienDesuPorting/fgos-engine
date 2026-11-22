@@ -8,7 +8,7 @@ namespace fgos {
 
 struct BmpImage {
     int w = 0, h = 0;               // h > 0 = bottom-up, h < 0 = top-down
-    std::vector<uint32_t> rgba;     // RGBA8888, top-down order after load()
+    std::vector<uint32_t> rgba;     // ARGB8888 values (SDL semantics), top-down after load()
 
     bool load(const uint8_t* p, size_t n);
     bool valid() const { return w > 0 && h > 0; }
