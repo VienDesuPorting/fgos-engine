@@ -68,11 +68,15 @@ struct GameHost : Host {
     FGFArchive save_fgf;       // 16Bit/save.fgf — confirm panel + YES/NO
     FGFArchive load_fgf;       // 16Bit/load.fgf
     FGFArchive quit_fgf;       // 16Bit/quit.fgf
+    FGFArchive title_fgf;      // 16Bit/title.fgf — «return to title» confirm
     Audio audio;
     Font font;
     Font font_small;   // 18px crisp mincho: name-entry field glyphs
     Font font_cand;    // 18px crisp gothic: name-entry candidate table
-    Font font_slot;    // 18px antialiased gothic: save-slot data lines
+    Font font_slot;    // ~14px antialiased mincho: save-slot row text
+    Font font_slot_big;  // ~16px: type-14 list labels (per the PC capture)
+    Font font_slot_s;    // ~13px: type-14 list data — name+date+time must
+                         // fit the capsule (the user's requested fix)
                        // (crisp snap fattens thin strokes until a dense
                        // line of glyphs merges — verified against PIL)
 
@@ -135,6 +139,39 @@ struct GameHost : Host {
     bool sys_btn_on = false;            // 戻る button pressed state
     int menu_choice = 0;                // --menu-choice: first headless pick
     static const int SB_X = 240, SB_Y = 382, SB_W = 160, SB_H = 24;
+    // type 14 (ロード) slot list: the sf-020 background carries the ten
+    // dark capsules (left col x=47..310, right col x=343..606, rows
+    // y=105..131 step 50) and the RED indicator spheres (center x≈40,
+    // row 0 y≈104..130); a GREEN sphere (sf-021 cell 0, the 26x26 orb at
+    // the cell's left edge) is blitted over the red one for occupied
+    // slots. Row text is runtime white mincho: FILE01.. labels from the
+    // 0x420fd8 table at pill-rel x≈24, ink y pill_top+6..+20 (baseline
+    // +19), then the data column at pill-rel x≈88 — "%s %s%s %d/%02d/
+    // %02d %02d:%02d" (0x421090) or, empty, "%s －データがありません－"
+    // (0x421074). The original's fixed columns let the time overflow
+    // past the pill's rounded right end on 4-digit years — we keep the
+    // columns but clip the data at the capsule's flat interior edge
+    // (a deliberate port fix; the raw tm_year "126" still fits).
+    static constexpr int SLOT_COL_X[2] = {47, 343}, SLOT_COL_W = 264,
+                         SLOT_ROW0_Y = 105, SLOT_ROW_PITCH = 50,
+                         SLOT_TXT_BASE = 19, SLOT_TXT_LABEL_X = 24,
+                         SLOT_TXT_DATA_X = 85;
+    int sys_slot = -1;   // type 14: pill held down (0-based slot)
+
+    // pill hit test for the type-14 list (click = press + release inside)
+    int load_slot_at(int x, int y) const {
+        for (int col = 0; col < 2; col++) {
+            if (x < SLOT_COL_X[col] || x >= SLOT_COL_X[col] + SLOT_COL_W)
+                continue;
+            int row = (y - SLOT_ROW0_Y) / SLOT_ROW_PITCH;
+            if (row < 0 || row >= 5) continue;
+            if (y < SLOT_ROW0_Y + row * SLOT_ROW_PITCH ||
+                y >= SLOT_ROW0_Y + row * SLOT_ROW_PITCH + 26)
+                continue;
+            return col * 5 + row;
+        }
+        return -1;
+    }
 
     // --- name entry (window type 6, CTextWindow ctor 0x40c730) ---
     // Sprites: sf-007 bg; sf-008/sf-009 = 7 mode buttons 100x24 (normal /
@@ -178,61 +215,207 @@ struct GameHost : Host {
                          NE_NAME_Y = 87;
 
     // --- save system (CFgosData, Fgos.exe 0x407e80 save / 0x408220 load) ---
-    // Right-click while reading opens the context menu (sf-022: labels
-    // スクリーン/メッセージ/効果音/BGM/セーブ/ロード/ヘルプ/終了 baked into the
-    // bitmap). セーブ/ロード open the 10-slot list: sf-025 (save) / sf-026
-    // (load) 360x200 panels with 「ファイル 1..10」 labels baked in at a
-    // ~19.5px pitch; the engine draws the slot data (player name + save
-    // time "%s %s%s %d/%02d/%02d %02d:%02d", 0x40b5c4) beside each label —
-    // empty slot => 「｜データがありません｜」 (0x421074). Picking a slot asks
-    // for confirmation (save.fgf/load.fgf svf/lf-001 240x120 panels +
-    // YES/NO buttons svf-002..005). The original writes ./SYSTEM/GAME%d.sav
-    // (1..10; slot 0 = the toolbar << quickload slot). The four settings
-    // items open the config screen (window type 13, sf-017 — same screen
-    // as the title menu), ヘルプ the help screen (type 15), 終了 the quit
-    // confirm (quit.fgf). Panel placement is centered — no reference
-    // capture of the open menu yet; to be trued up against a wine
-    // screenshot later.
-    enum class Ov { None, Ctx, SlotList, Confirm };
+    // Right-click while reading opens the context menu — in the original a
+    // Win32 owner-draw popup (TrackPopupMenu @0x403278, rebuilt per click
+    // @0x402b40): sf-022 rows (100x20 cells: col0 normal / col1 hover /
+    // col2 pressed), submenus for the settings (sf-023 120x20 cells: col0
+    // unchecked / col1 hover / col2 checked-current, ID base 0x9ca4) and
+    // for セーブ/ロード the 10-slot lists (IDs 0x9cac-0x9cbb save /
+    // 0x9d14-0x9d1d load): each row a 310x20 marble strip cut from
+    // sf-026 (save) / sf-025 (load) at x=2..312 in natural 20px tiling —
+    // the baked ファイル 1..10 labels ride along and ARE the row labels
+    // (their strokes map 1:1 onto the PC capture; the "FILE01".."FILE10"
+    // table 0x420fd8 and the "%s ..." formats 0x421074/0x421090 belong
+    // to the fullscreen save/load list, not this cascade). Runtime draws
+    // only the data column: "%s%s %d/%02d/%02d %02d:%02d" (surname+given
+    // glued, raw tm_year — 126 on a 2026 machine, confirmed on the PC
+    // capture) or the empty-slot －－データがありません－－ 0x421250; MS
+    // Mincho ~14px, solid dark, no hover highlight, no submenu arrows
+    // (verified against the capture). Clicking a slot opens the confirm
+    // dialog (0x40c1a0 'save'/'load'/'title'/'quit' -> <name>.fgf: panel
+    // 240x120 + YES/NO 100x24). ヘルプ = WinHelpA("SM.HLP", HELP_FINDER)
+    // @0x40e7bd; 終了 = the 'title' dialog (tf-001 «タイトル画面に戻ります。
+    // Return "Main Title" ?») — YES destroys the script window and returns
+    // to the main menu; the app-level quit (qf-001 «Quit "SADISTIC
+    // MEDICINE" ?») belongs to the window close / title-menu 終了. Saves
+    // go to ./SYSTEM/GAME%d.sav (1..10; slot 0 = the toolbar << quickload).
+    enum class Ov { None, Ctx, Confirm };
     Ov overlay = Ov::None;
     int ov_sel = 0;               // ctx item / slot (0-based)
-    int ov_slot_mode = 0;         // SlotList: 1 = save, 2 = load
+    int ov_slot_mode = 0;         // slot cascade: 1 = save, 2 = load
     int confirm_kind = 0;         // Confirm: 0 = save, 1 = load, 2 = quit
     int confirm_slot = 0;
     bool confirm_on_yes = false;  // hover state of the YES button
     SDL_Surface* spr_ctx_menu = nullptr;    // sf-022 (300x160, 8 rows)
-    SDL_Surface* spr_slots[2] = {};         // sf-025 save / sf-026 load
+    SDL_Surface* spr_opts = nullptr;        // sf-023 (360x160): option panels
+    // slot cascade sheets: [0] = load (sf-025), [1] = save (sf-026) — the
+    // original paints the セーブ items from sprite slot 9 (sf-026) and the
+    // ロード items from slot 8 (sf-025); both 360x200 sheets carry baked
+    // ファイル 1..10 labels (x=27..93) that double as the cascade's row
+    // labels — the cascade window x=2..312 keeps them in view
+    SDL_Surface* spr_slots[2] = {};
     SDL_Surface* spr_sphere = nullptr;      // sf-021 cell 0 (48x30 bullet)
-    SDL_Surface* spr_confirm[3] = {};       // svf-001 / lf-001 / qf-001
+    // confirm panels: 0=save(svf-001) 1=load(lf-001) 2=quit(qf-001)
+    // 3=return-to-title(tf-001); YES/NO buttons shared (identical art)
+    SDL_Surface* spr_confirm[4] = {};
     SDL_Surface* spr_btn_yes[2] = {};       // normal / highlight
     SDL_Surface* spr_btn_no[2] = {};        // normal / highlight
     int cur_cd_track = 0;         // last CDP n -> G_CDTRACK
     int cur_cg_number = -1;       // last GL n -> G_GRPINDEX
     bool ctx_allowed = false;     // context menu only at a reading wait
     bool just_loaded = false;     // a load happened mid-wait: stay put
-    bool quit_requested = false;  // quit confirm YES
+    bool quit_requested = false;  // quit confirm YES (qf-001)
+    bool to_title = false;        // title confirm YES (tf-001): back to menu
     // settings (context menu opens the config screen; keys act on it —
     // the sf-017 selection markers are not reversed yet)
     bool cfg_fullscreen = false;
     int cfg_speed = 1;            // 0 遅い / 1 標準 / 2 速い / 3 ウェイト無し
     bool cfg_sound = true;
+    bool cfg_bgm = true;
     static const int CTX_N = 8;
     // sf-022 is a 3-column sheet (100x160 each): col0 normal, col1 the
     // red-purple SELECTED tint, col2 pressed (col0/col2 are near-identical,
     // 14512/16000 px). The menu shows ONE column; the selected row blits
     // its 100x20 strip from col1 — the original's highlight mechanism.
+    // The panel opens AT the right-click point (PC reference capture:
+    // panel top-left lands by the cursor, any screen position works),
+    // clamped to stay fully on screen; ctx_x/ctx_y hold the live position,
+    // CTX_X/CTX_Y the centered fallback.
     static constexpr int CTX_X = 270, CTX_Y = 160, CTX_W = 100, CTX_H = 160,
                          CTX_ROW_H = 20;
-    static constexpr int SLOT_PX = 140, SLOT_PY = 140, SLOT_N = 10;
-    // label pitch measured on the sf-025 panel: ファイル 1 at y=10,
-    // ファイル 10 at y=186 -> 19.55px/row (fixed point x100)
-    static constexpr int SLOT_ROW0 = 10, SLOT_PITCH_X100 = 1955;
+    int ctx_x = CTX_X, ctx_y = CTX_Y;
+    int mouse_x = -1, mouse_y = -1;   // last motion, logical 640x480 coords
+
+    void open_ctx_menu(int x, int y) {
+        overlay = Ov::Ctx;
+        ov_sel = -1;
+        ctx_open = -1;
+        sub_sel = -1;
+        // top-left at the click point (Win32 context-menu convention;
+        // the reference capture shows the panel opening right by the
+        // cursor), clamped so the whole panel stays visible
+        ctx_x = x;
+        ctx_y = y;
+        if (ctx_x < 0) ctx_x = 0;
+        if (ctx_x > W - CTX_W) ctx_x = W - CTX_W;
+        if (ctx_y < 0) ctx_y = 0;
+        if (ctx_y > H - CTX_H) ctx_y = H - CTX_H;
+    }
+
+    // ---- hover cascades (PC reference) ----
+    // Hovering スクリーン/メッセージ/効果音/BGM opens that item's option
+    // panel flush right of the menu, top at the hovered row. Panels are
+    // row bands of the sf-023 sheet (360x160 = 3 columns of 120x160:
+    // col0 dim base, col1 hover tint, col2 current value with the red
+    // check). Sections: rows 0-1 フルスクリーン/ウィンドウ (screen),
+    // rows 2-5 遅い/標準/速い/ウェイト無し (message speed, sheet y=40),
+    // rows 6-7 ON/OFF (効果音 and BGM, sheet y=120). The reference BGM
+    // capture measures a 124x44 box for the 2-row section: 120x40 crop
+    // + a 2px white frame the engine draws around it (the sheet itself
+    // only carries a 1px light top/left edge, dark separators between
+    // columns/sections). The blue seam arrow (~7x11, RGB ~(65,157,248))
+    // is drawn, not a sprite — no blue triangle exists in any BMP.
+    static constexpr int OPT_W = 120, OPT_FRAME = 2;
+    struct OptSec { int y0, n; };
+    static constexpr OptSec CTX_SEC[4] = {
+        {0, 2}, {40, 4}, {120, 2}, {120, 2}};
+    int ctx_open = -1;   // item whose option panel is shown (-1 none)
+    int sub_sel = -1;    // hovered option row inside that panel
+
+    int ctx_opt_cur(int item) const {
+        switch (item) {
+        case 0: return cfg_fullscreen ? 0 : 1;
+        case 1: return cfg_speed;
+        case 2: return cfg_sound ? 0 : 1;
+        case 3: return cfg_bgm ? 0 : 1;
+        }
+        return -1;
+    }
+    SDL_Rect ctx_sub_rect() const {
+        // items 0-3: option panels (sf-023 sections); items 4-5: the slot
+        // list cascade — the original's Win32 submenus of the セーブ/ロード
+        // rows. Slot panel = the sf-025/026 window x=2..312 (310x200: ten
+        // 310x20 marble strips stacked naturally, baked ファイル N labels
+        // included). Placement per the PC capture: flush right of the
+        // parent row; slid left to the screen edge when it would overflow
+        // (may overlap the menu itself); flipped up so the panel bottom
+        // meets the parent row's top when it does not fit below (cascade
+        // top = item_top - 200 there)
+        if (ctx_open >= 4) {
+            int w = 310, h = 200;
+            int x = ctx_x + CTX_W;
+            if (x + w + 1 > W) x = W - w - 1;
+            if (x < 0) x = 0;
+            int item_top = ctx_y + ctx_open * CTX_ROW_H;
+            // Win32 submenu placement, minimal-shift form: top-aligned
+            // with the parent row, then slid up just enough to stay on
+            // screen (the PC capture shows the full flip above the row;
+            // we keep the panel low per the user's request — closer to
+            // the cursor when the menu opens over the text window)
+            int y = item_top;
+            if (y + h + 1 > H) y = H - h - 1;
+            if (y < 0) y = 0;
+            return {x, y, w, h};
+        }
+        const OptSec& s = CTX_SEC[ctx_open];
+        int w = OPT_W + 2 * OPT_FRAME, h = s.n * CTX_ROW_H + 2 * OPT_FRAME;
+        int x = ctx_x + CTX_W;                      // flush right of the menu
+        if (x + w > W) x = ctx_x - w + OPT_FRAME;   // flip left near the edge
+        return {x, ctx_y + ctx_open * CTX_ROW_H, w, h};
+    }
+    int ctx_sub_row(int x, int y) const {
+        if (ctx_open < 0) return -1;
+        SDL_Rect r = ctx_sub_rect();
+        if (x < r.x || x >= r.x + r.w || y < r.y || y >= r.y + r.h)
+            return -1;
+        if (ctx_open >= 4) {   // slot rows = the 20px strips, text at +18
+            int row = (y - r.y) / CTX_ROW_H;
+            return (row >= 0 && row < SLOT_N) ? row : -1;
+        }
+        if (!spr_opts) return -1;
+        int row = (y - r.y - OPT_FRAME) / CTX_ROW_H;
+        if (row < 0 || row >= CTX_SEC[ctx_open].n) return -1;
+        return row;
+    }
+    void ctx_apply_option(int item, int opt) {
+        switch (item) {
+        case 0:  // スクリーン: フルスクリーン / ウィンドウ
+            if (cfg_fullscreen != (opt == 0)) {
+                cfg_fullscreen = (opt == 0);
+                if (window)
+                    SDL_SetWindowFullscreen(window, cfg_fullscreen
+                                                    ? SDL_WINDOW_FULLSCREEN_DESKTOP
+                                                    : 0);
+            }
+            break;
+        case 1: cfg_speed = opt; break;   // 遅い/標準/速い/ウェイト無し
+        case 2: cfg_sound = (opt == 0); break;
+        case 3:                          // BGM ON / OFF
+            cfg_bgm = (opt == 0);
+            if (cfg_bgm) {
+                if (cur_cd_track > 1) bgm_play(cur_cd_track, true);
+            } else {
+                audio.stop_bgm();
+            }
+            break;
+        }
+    }
+    static constexpr int SLOT_N = 10;
+    // slot cascade metrics from the PC capture: the panel is the sheet
+    // window x=2..312 (the baked ファイル 1..10 labels ARE the row labels —
+    // their strokes map onto the capture at x0=2 with natural 20px
+    // tiling); the runtime draws ONLY the data column at x=110 (name+date
+    // or the －－データがありません－－ constant 0x421250), MS Mincho ~14px,
+    // solid dark, baseline strip_top+17
+    static constexpr int SLOT_ROW_H = 20, SLOT_BASELINE = 17,
+                         SLOT_DATA_X = 110;
     static constexpr int CONF_PX = 200, CONF_PY = 150, CONF_BW = 100,
                          CONF_BH = 24, CONF_BY = 292;
     // slot list cache (refreshed when the list opens)
     struct SlotInfo {
         bool exists = false;
-        std::u32string line;      // name + date, or 「データがありません」
+        std::u32string line;      // name + date; empty slots draw the
+                                  // －－データがありません－－ constant
     };
     SlotInfo slot_cache[SLOT_N];
 
@@ -244,21 +427,23 @@ struct GameHost : Host {
             SavFile g;
             if (!g.load(sav_path(path))) continue;
             slot_cache[i].exists = true;
-            std::u32string name1 = cp932_to_utf32(g.get_str("G_NAME1"));
-            std::u32string name2 = cp932_to_utf32(g.get_str("G_NAME2"));
+            // "%s %s%s %d/%02d/%02d %02d:%02d" (0x421090): surname+given
+            // concatenated without a space, then the date with tm_year
+            // RAW like the original — 98 on a 1998 machine, 126 today
+            // (confirmed on the PC capture)
+            std::u32string name = cp932_to_utf32(g.get_str("G_NAME1")) +
+                                  cp932_to_utf32(g.get_str("G_NAME2"));
             int32_t t = g.get_int("G_TIME", 0);
             char dbuf[40];
             time_t tt = (time_t)t;
             struct tm* tmv = localtime(&tt);
-            // the original prints tm_year raw (98 on a 1998 machine); we
-            // print the real year — a deliberate port fix
             if (tmv)
-                std::snprintf(dbuf, sizeof dbuf, " %04d/%02d/%02d %02d:%02d",
-                              tmv->tm_year + 1900, tmv->tm_mon + 1,
-                              tmv->tm_mday, tmv->tm_hour, tmv->tm_min);
+                std::snprintf(dbuf, sizeof dbuf, " %d/%02d/%02d %02d:%02d",
+                              tmv->tm_year, tmv->tm_mon + 1, tmv->tm_mday,
+                              tmv->tm_hour, tmv->tm_min);
             else
                 std::snprintf(dbuf, sizeof dbuf, " ----/--/-- --:--");
-            slot_cache[i].line = name1 + U" " + name2 + utf8_to_utf32(dbuf);
+            slot_cache[i].line = name + utf8_to_utf32(dbuf);
         }
     }
 
@@ -360,7 +545,7 @@ struct GameHost : Host {
         }
         // BGM
         cur_cd_track = g.get_int("G_CDTRACK", 0);
-        if (cfg_sound) bgm_play(cur_cd_track, true);
+        if (cfg_bgm) bgm_play(cur_cd_track, true);
         // window options
         show_toolbar = g.get_int("TOOL", 1) != 0 && interp->dialect() != Dialect::CC;
         auto_mode = g.get_int("NOVEL", 0) != 0;
@@ -553,7 +738,7 @@ struct GameHost : Host {
         // <gamedir>/CDDA/ as trackNN.wav extracted from the original disc.
         if (n <= 1) { audio.stop_bgm(); cur_cd_track = 0; return; }
         cur_cd_track = n;      // G_CDTRACK (save system)
-        if (!cfg_sound) return;   // sound OFF: remember the track, stay quiet
+        if (!cfg_bgm) return;   // BGM OFF: remember the track, stay quiet
         char name[32];
         std::snprintf(name, sizeof name, "track%02d.wav", n);
         std::string p = cdda_dir.find(name);
@@ -695,14 +880,16 @@ struct GameHost : Host {
         }
         if (type >= 12 && type <= 15) {
             // System screens (start.psf routing: load=14, omake=12, config=13,
-            // help=15). Sprite screens from system.fgf; the script ignores the
-            // result (JP :HEAD back to the menu). Config/load/omake are
-            // display-only for now: no .SAV system, no options engine yet.
+            // help=15). Sprite screens from system.fgf; the result feeds the
+            // script (start.psf JP :HEAD) — r=2 from the type-14 list means
+            // a save was loaded and the interpreter state has moved on.
             int i = type - 12;
             if (spr_sys_bg[i]) {
                 sys_screen = type;
                 sys_btn_on = false;
+                sys_slot = -1;
                 menu_mouse_down = false;
+                if (type == 14) refresh_slot_cache();
                 sel.active = true;
                 sel.title.clear();
                 sel.opts.clear();
@@ -975,11 +1162,16 @@ struct GameHost : Host {
         if (spr_ne_bg && spr_ne_btn && spr_ne_kb)
             log("ui: name entry sf-007..012/027 loaded");
         // context menu (right-click while reading): sf-022 panel (labels
-        // baked in); slot lists sf-025 (save) / sf-026 (load) with the
-        // 「ファイル 1..10」 labels baked in; sf-021 sphere bullet strip
+        // baked in); slot cascade sheets with the 「ファイル 1..10」 labels
+        // baked in — sf-025 DARK labels (ロード base), sf-026 WHITE labels
+        // (セーブ base, per the command-table 0x9cac/0x9d14 handlers);
+        // the hovered row highlights via white runtime data text (ink-count match
+        // against the save-cascade capture); sf-021
+        // sphere bullet strip
         spr_ctx_menu = load_bmp(system_fgf.find("sf-022.bmp"), false);
-        spr_slots[0] = load_bmp(system_fgf.find("sf-025.bmp"), false);
-        spr_slots[1] = load_bmp(system_fgf.find("sf-026.bmp"), false);
+        spr_opts = load_bmp(system_fgf.find("sf-023.bmp"), false);
+        spr_slots[0] = load_bmp(system_fgf.find("sf-025.bmp"), false);  // load
+        spr_slots[1] = load_bmp(system_fgf.find("sf-026.bmp"), false);  // save
         if (const FGFEntry* e = system_fgf.find("sf-021.bmp")) {
             SDL_Surface* strip = load_bmp(e, true);
             if (strip && strip->w >= 48) {
@@ -994,36 +1186,41 @@ struct GameHost : Host {
                 SDL_FreeSurface(strip);
             }
         }
-        if (spr_ctx_menu && spr_slots[0])
-            log("ui: context menu sf-022 + slot panels sf-025/026 loaded");
+        if (spr_ctx_menu && spr_opts && spr_slots[0])
+            log("ui: context menu sf-022 + option panels sf-023 + "
+                "slot panels sf-025/026 loaded");
     }
 
-    // save/load/quit confirmation panels (called once the archives are
-    // open — see main())
+    // save/load/quit/title confirmation panels (called once the archives
+    // are open — see main())
     void load_confirm_sprites() {
         struct { FGFArchive* arc; const char* panel, *yes, *yes_hi,
-                 *no, *no_hi; } conf[3] = {
+                 *no, *no_hi; } conf[4] = {
             {&save_fgf, "svf-001.bmp", "svf-002.bmp", "svf-003.bmp",
              "svf-004.bmp", "svf-005.bmp"},
             {&load_fgf, "lf-001.bmp", "lf-002.bmp", "lf-003.bmp",
              "lf-004.bmp", "lf-005.bmp"},
             {&quit_fgf, "qf-001.bmp", "qf-002.bmp", "qf-003.bmp",
              "qf-004.bmp", "qf-005.bmp"},
+            {&title_fgf, "tf-001.bmp", "tf-002.bmp", "tf-003.bmp",
+             "tf-004.bmp", "tf-005.bmp"},
         };
         int panels = 0;
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {
             FGFArchive& a = *conf[i].arc;
             if (!a.entries().empty()) {
                 spr_confirm[i] = bmp_to_surface(a, a.find(conf[i].panel), false);
-                spr_btn_yes[0] = bmp_to_surface(a, a.find(conf[i].yes), false);
-                spr_btn_yes[1] = bmp_to_surface(a, a.find(conf[i].yes_hi), false);
-                spr_btn_no[0] = bmp_to_surface(a, a.find(conf[i].no), false);
-                spr_btn_no[1] = bmp_to_surface(a, a.find(conf[i].no_hi), false);
+                if (i == 0) {   // YES/NO art is identical across the four
+                    spr_btn_yes[0] = bmp_to_surface(a, a.find(conf[i].yes), false);
+                    spr_btn_yes[1] = bmp_to_surface(a, a.find(conf[i].yes_hi), false);
+                    spr_btn_no[0] = bmp_to_surface(a, a.find(conf[i].no), false);
+                    spr_btn_no[1] = bmp_to_surface(a, a.find(conf[i].no_hi), false);
+                }
                 if (spr_confirm[i]) panels++;
             }
         }
-        if (panels) log("ui: save/load/quit confirm panels loaded (" +
-                        std::to_string(panels) + "/3)");
+        if (panels) log("ui: save/load/quit/title confirm panels loaded (" +
+                        std::to_string(panels) + "/4)");
     }
 
     void blit_glyph(Font& f, const Font::Glyph& g, int px, int py,
@@ -1244,16 +1441,18 @@ struct GameHost : Host {
             if (sys_screen == 13) {
                 // config screen live values — our own status line (the
                 // sf-017 selection markers are not reversed yet); keys:
-                // F fullscreen, 1-4 message speed, M sound
+                // F fullscreen, 1-4 message speed, M SE, B BGM
                 const char* speed[4] = {"遅い", "標準", "速い", "ウェイト無し"};
                 std::u32string line =
                     utf8_to_utf32("画面: ") +
                     (cfg_fullscreen ? U"フルスクリーン" : U"ウィンドウ") +
                     U"  [F]   速度: " + utf8_to_utf32(speed[cfg_speed]) +
-                    U"  [1-4]   音: " + (cfg_sound ? U"ON" : U"OFF") + U"  [M]";
+                    U"  [1-4]   効果音: " + (cfg_sound ? U"ON" : U"OFF") +
+                    U"  [M]   BGM: " + (cfg_bgm ? U"ON" : U"OFF") + U"  [B]";
                 uint32_t white = SDL_MapRGBA(frame->format, 255, 255, 255, 255);
                 draw_text_outlined(40, 440, line, white);
             }
+            if (sys_screen == 14) draw_load_slots();
             return;
         }
         if (name_ui) {
@@ -1393,47 +1592,147 @@ struct GameHost : Host {
         }
     }
 
+    // slot rows inside a cascade panel at (px,py): the baked ファイル N
+    // labels come with the panel bitmap (window x=2..312 of the sheet);
+    // only the data column is drawn — name+date or the no-data marker.
+    // The hovered row (hover >= 0) draws its data WHITE — the highlight
+    // effect, measured on the PC save-cascade capture (the
+    // hovered row's label matches the base sheet exactly; only the data
+    // column flips to white)
+    void draw_slot_rows(int px, int py, int hover = -1) {
+        // like the original's owner-draw items: solid near-black mincho
+        // text straight on the marble (no outline); white on the hovered
+        // row
+        uint32_t ink = SDL_MapRGBA(frame->format, 0, 0, 0, 255);
+        uint32_t white = SDL_MapRGBA(frame->format, 255, 255, 255, 255);
+        for (int i = 0; i < SLOT_N; i++) {
+            int baseline = py + i * SLOT_ROW_H + SLOT_BASELINE;
+            const SlotInfo& s = slot_cache[i];
+            draw_text(font_slot, px + SLOT_DATA_X, baseline,
+                      s.exists ? s.line : U"－－データがありません－－",
+                      i == hover ? white : ink);
+        }
+    }
+
+    // fullscreen load list (window type 14, sf-020 background): row text
+    // over the baked capsules + the green sphere sprite over the baked
+    // red one on occupied slots (measured on the PC capture)
+    void draw_load_slots() {
+        uint32_t white = SDL_MapRGBA(frame->format, 255, 255, 255, 255);
+        for (int i = 0; i < SLOT_N; i++) {
+            int col = i / 5, row = i % 5;   // FILE01-05 left, 06-10 right
+            int px = SLOT_COL_X[col], py = SLOT_ROW0_Y + row * SLOT_ROW_PITCH;
+            const SlotInfo& s = slot_cache[i];
+            if (s.exists && spr_sphere) {
+                // sf-021 cell 0 (30x30 with the green orb centered at
+                // ~(13,14)) blitted over the baked red sphere so its
+                // center lands on (40,118) — the PC capture's green
+                // orb fully covers the red one
+                SDL_Rect src{0, 0, 30, 30};
+                SDL_Rect dst{px - 20, py - 1, 30, 30};
+                SDL_BlitSurface(spr_sphere, &src, frame, &dst);
+            }
+            char file[8];
+            std::snprintf(file, sizeof file, "FILE%02d", i + 1);
+            draw_text(font_slot_big, px + SLOT_TXT_LABEL_X,
+                      py + SLOT_TXT_BASE, utf8_to_utf32(file), white);
+            const std::u32string& data =
+                s.exists ? s.line : U"－データがありません－";
+            // port fix per the user's request: the original's fixed
+            // columns let the time run past the capsule's rounded end
+            // (raw tm_year on a 2026 machine makes it worse); we draw
+            // the data at 13px so name+date+time fits inside the flat
+            // interior edge (249) instead of overflowing like the PC
+            int max_w = SLOT_COL_W - SLOT_TXT_DATA_X - 15;
+            int cx = px + SLOT_TXT_DATA_X;
+            for (char32_t c : data) {
+                if (cx - (px + SLOT_TXT_DATA_X) >= max_w) break;
+                const Font::Glyph* g = font_slot_s.glyph(c);
+                if (g)
+                    blit_glyph(font_slot_s, *g, cx, py + SLOT_TXT_BASE, white);
+                cx += font_slot_s.char_advance(c);
+            }
+        }
+    }
+
     // ---------------- save-system overlays (right-click menu) ---------------
     void draw_overlay() {
         if (overlay == Ov::None) return;
         fill_rect_alpha({0, 0, W, H}, 0xA0000000);   // scene behind dialogs
         if (overlay == Ov::Ctx && spr_ctx_menu) {
-            // one 100x160 column of the sf-022 sheet; the selected row
-            // comes from the red-purple col1 (see CTX constants)
+            // one 100x160 column of the sf-022 sheet at the click point;
+            // the selected row comes from the red-purple col1
             SDL_Rect src{0, 0, CTX_W, CTX_H};
-            SDL_Rect d{CTX_X, CTX_Y, CTX_W, CTX_H};
+            SDL_Rect d{ctx_x, ctx_y, CTX_W, CTX_H};
             SDL_BlitSurface(spr_ctx_menu, &src, frame, &d);
-            if (ov_sel >= 0) {
-                SDL_Rect hsrc{CTX_W, ov_sel * CTX_ROW_H, CTX_W, CTX_ROW_H};
-                SDL_Rect hdst{CTX_X, CTX_Y + ov_sel * CTX_ROW_H, CTX_W,
-                              CTX_ROW_H};
+            int lit = (sub_sel >= 0) ? ctx_open : ov_sel;   // Win32: the
+            if (lit >= 0) {                                 // parent row stays
+                SDL_Rect hsrc{CTX_W, lit * CTX_ROW_H, CTX_W, CTX_ROW_H}; // lit while
+                SDL_Rect hdst{ctx_x, ctx_y + lit * CTX_ROW_H, CTX_W,    // hovering
+                              CTX_ROW_H};                              // the panel
                 SDL_BlitSurface(spr_ctx_menu, &hsrc, frame, &hdst);
             }
-        } else if (overlay == Ov::SlotList) {
-            SDL_Surface* p = spr_slots[ov_slot_mode - 1];
-            if (p) {
-                SDL_Rect d{SLOT_PX, SLOT_PY, p->w, p->h};
-                SDL_BlitSurface(p, nullptr, frame, &d);
-                uint32_t white = SDL_MapRGBA(frame->format, 255, 255, 255, 255);
-                uint32_t gray = SDL_MapRGBA(frame->format, 205, 205, 205, 255);
-                for (int i = 0; i < SLOT_N; i++) {
-                    // row top; draw_text takes a BASELINE (glyphs rise
-                    // from it — blit_glyph draws at py+g.y0), so ink lands
-                    // at y..y+14 like the baked ファイル N labels
-                    int y = SLOT_PY + SLOT_ROW0 + (i * SLOT_PITCH_X100) / 100;
-                    if (i == ov_sel)
-                        fill_rect_alpha({SLOT_PX + 4, y - 2, p->w - 8,
-                                         SLOT_PITCH_X100 / 100 + 4}, 0x50FFD070);
-                    const SlotInfo& s = slot_cache[i];
-                    // outlined: the panel is a busy cloud texture — plain
-                    // white glyphs drown in it
-                    if (!s.exists) {
-                        draw_text_outlined(font_slot, SLOT_PX + 128, y + 17,
-                                           U"｜データがありません｜", gray);
-                    } else {
-                        draw_text_outlined(font_slot, SLOT_PX + 128, y + 17,
-                                           s.line, white);
-                    }
+            // hover cascades, the original's Win32 submenus: settings rows
+            // open their option panel (sf-023 band in a 2px white frame,
+            // col2 = current value with the check, col1 = hovered option);
+            // セーブ/ロード rows cascade the 10-slot list — the sheet
+            // window x=2..312 (310x200, natural 20px row tiling; skips the
+            // sheet's own white col0-1, keeps the baked ファイル 1..10
+            // labels — they ARE the row labels, their strokes map 1:1 onto
+            // the PC capture; the FILE01.. table 0x420fd8 + the "%s ..."
+            // formats 0x421074/0x421090 belong to the fullscreen list)
+            if (ctx_open >= 4) {
+                // base panel: セーブ -> sf-026 (white baked labels),
+                // ロード -> sf-025 (dark labels) — the command-table
+                // handlers pick the sheet (0x9cac セーブ / 0x9d14 ロード);
+                // confirmed by ink counts on both captures.
+                // The hovered row highlights via WHITE data text only
+                // (its baked label stays as-is:
+                // the save-cascade capture's hovered row matches sf-026
+                // exactly, 165/83 ink px; only the data column flips)
+                SDL_Surface* p =
+                    spr_slots[ov_slot_mode == 1 ? 1 : 0];
+                if (p) {
+                    SDL_Rect box = ctx_sub_rect();
+                    SDL_Rect src{2, 0, 310, 200};
+                    SDL_Rect d{box.x, box.y, 310, 200};
+                    SDL_BlitSurface(p, &src, frame, &d);
+                    // frame: pure-white 1px rect on all four sides (the
+                    // PC capture shows 255,255,255 — not the bitmap's
+                    // gray top row, which stays visible right under it)
+                    fill_rect_alpha({box.x - 1, box.y - 1, 312, 1},
+                                    0xFFFFFFFF);
+                    fill_rect_alpha({box.x - 1, box.y, 1, 200}, 0xFFFFFFFF);
+                    fill_rect_alpha({box.x + 310, box.y, 1, 200}, 0xFFFFFFFF);
+                    fill_rect_alpha({box.x - 1, box.y + 200, 312, 1},
+                                    0xFFFFFFFF);
+                    draw_slot_rows(box.x, box.y, sub_sel);
+                }
+            } else if (ctx_open >= 0 && spr_opts &&
+                       spr_opts->w == 3 * OPT_W) {
+                const OptSec& s = CTX_SEC[ctx_open];
+                SDL_Rect box = ctx_sub_rect();
+                fill_rect_alpha(box, 0xFFFFFFFF);
+                SDL_Rect bsrc{0, s.y0, OPT_W, s.n * CTX_ROW_H};
+                SDL_Rect bdst{box.x + OPT_FRAME, box.y + OPT_FRAME, OPT_W,
+                              s.n * CTX_ROW_H};
+                SDL_BlitSurface(spr_opts, &bsrc, frame, &bdst);
+                int cur = ctx_opt_cur(ctx_open);
+                if (cur >= 0) {
+                    SDL_Rect csrc{2 * OPT_W, s.y0 + cur * CTX_ROW_H, OPT_W,
+                                  CTX_ROW_H};
+                    SDL_Rect cdst{box.x + OPT_FRAME,
+                                  box.y + OPT_FRAME + cur * CTX_ROW_H, OPT_W,
+                                  CTX_ROW_H};
+                    SDL_BlitSurface(spr_opts, &csrc, frame, &cdst);
+                }
+                if (sub_sel >= 0) {
+                    SDL_Rect hsrc{OPT_W, s.y0 + sub_sel * CTX_ROW_H, OPT_W,
+                                  CTX_ROW_H};
+                    SDL_Rect hdst{box.x + OPT_FRAME,
+                                  box.y + OPT_FRAME + sub_sel * CTX_ROW_H,
+                                  OPT_W, CTX_ROW_H};
+                    SDL_BlitSurface(spr_opts, &hsrc, frame, &hdst);
                 }
             }
         } else if (overlay == Ov::Confirm && spr_confirm[confirm_kind]) {
@@ -1451,118 +1750,191 @@ struct GameHost : Host {
         }
     }
 
-    int slot_row_at(int x, int y) const {
-        SDL_Surface* p = spr_slots[ov_slot_mode - 1];
-        if (!p) return -1;
-        if (x < SLOT_PX || x >= SLOT_PX + p->w || y < SLOT_PY ||
-            y >= SLOT_PY + p->h)
-            return -1;
-        int r = (y - SLOT_PY - SLOT_ROW0) * 100 / SLOT_PITCH_X100;
-        return (r >= 0 && r < SLOT_N) ? r : -1;
-    }
-
     // one event while an overlay is up; may perform the pending action.
     void handle_overlay_event(const SDL_Event& e) {
-        auto ctx_row = [&](int x, int y) -> int {
-            if (x < CTX_X || x >= CTX_X + CTX_W || y < CTX_Y ||
-                y >= CTX_Y + CTX_H)
-                return -1;
-            return (y - CTX_Y) / CTX_ROW_H;
-        };
-        if (overlay == Ov::Ctx) {
-            if (e.type == SDL_MOUSEMOTION)
-                ov_sel = ctx_row(e.motion.x, e.motion.y);
-            if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1)
-                ov_sel = ctx_row(e.button.x, e.button.y);
-            if (e.type == SDL_MOUSEBUTTONUP && e.button.button == 1 &&
-                ov_sel >= 0 && ctx_row(e.button.x, e.button.y) == ov_sel) {
-                int item = ov_sel;
-                overlay = Ov::None;
-                switch (item) {
-                case 0: case 1: case 2: case 3:   // スクリーン/メッセージ/効果音/BGM
-                    // the config screen (window type 13, sf-017) — same
-                    // screen the title menu opens
-                    sys_screen = 13;
-                    sel.active = true;
-                    sel.title.clear();
-                    run_selector();
-                    sys_screen = 0;
-                    sel.active = false;
-                    break;
-                case 4:                          // セーブ
-                    ov_slot_mode = 1;
-                    refresh_slot_cache();
-                    overlay = Ov::SlotList;
-                    ov_sel = -1;
-                    break;
-                case 5:                          // ロード
-                    ov_slot_mode = 2;
-                    refresh_slot_cache();
-                    overlay = Ov::SlotList;
-                    ov_sel = -1;
-                    break;
-                case 6: {                        // ヘルプ (type 15)
-                    sys_screen = 15;
-                    sel.active = true;
-                    sel.title.clear();
-                    run_selector();
-                    sys_screen = 0;
-                    sel.active = false;
-                    break;
-                }
-                case 7:                          // 終了 -> quit confirm
-                    confirm_kind = 2;
-                    confirm_slot = 0;
-                    confirm_on_yes = false;
-                    overlay = Ov::Confirm;
-                    break;
-                }
-            }
-            if (e.type == SDL_KEYDOWN) {
-                SDL_Keysym k = e.key.keysym;
-                if (k.sym == SDLK_UP) ov_sel = ov_sel < 0 ? CTX_N - 1 : (ov_sel + CTX_N - 1) % CTX_N;
-                if (k.sym == SDLK_DOWN) ov_sel = ov_sel < 0 ? 0 : (ov_sel + 1) % CTX_N;
-                if ((k.sym == SDLK_RETURN || k.sym == SDLK_KP_ENTER ||
-                     k.sym == SDLK_SPACE) && ov_sel >= 0) {
-                    SDL_Event fake;
-                    std::memset(&fake, 0, sizeof fake);
-                    fake.type = SDL_MOUSEBUTTONUP;
-                    fake.button.button = 1;
-                    handle_overlay_event(fake);
-                }
-                if (k.sym == SDLK_ESCAPE) overlay = Ov::None;
-            }
-            if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 3)
-                overlay = Ov::None;   // right click closes
+        // a system screen is up (types 12..15): its input runs through the
+        // shared handler — the flowtest injects events here, the selector
+        // loop calls it directly
+        if (sys_screen && overlay == Ov::None) {
+            handle_sys_event(e);
             return;
         }
-        if (overlay == Ov::SlotList) {
-            if (e.type == SDL_MOUSEMOTION) ov_sel = slot_row_at(e.motion.x, e.motion.y);
-            if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1)
-                ov_sel = slot_row_at(e.button.x, e.button.y);
-            if (e.type == SDL_MOUSEBUTTONUP && e.button.button == 1 &&
-                ov_sel >= 0 && slot_row_at(e.button.x, e.button.y) == ov_sel) {
-                confirm_kind = ov_slot_mode - 1;   // 0 save / 1 load
-                confirm_slot = ov_sel + 1;
-                confirm_on_yes = false;
-                overlay = Ov::Confirm;
+        auto ctx_row = [&](int x, int y) -> int {
+            if (x < ctx_x || x >= ctx_x + CTX_W || y < ctx_y ||
+                y >= ctx_y + CTX_H)
+                return -1;
+            return (y - ctx_y) / CTX_ROW_H;
+        };
+        if (overlay == Ov::Ctx) {
+            auto open_cascade = [&](int item) {
+                // rows 0-3: option panel; 4-5: the slot list cascade
+                // (Win32 submenu — hovering the row is enough, like the
+                // original's TrackPopupMenu submenus)
+                if (ctx_open == item) return;
+                ctx_open = item;
+                if (item >= 4) {
+                    ov_slot_mode = item - 3;   // 4 -> save, 5 -> load
+                    refresh_slot_cache();
+                    sub_sel = -1;
+                }
+            };
+            if (e.type == SDL_MOUSEMOTION) {
+                ov_sel = ctx_row(e.motion.x, e.motion.y);
+                sub_sel = ctx_sub_row(e.motion.x, e.motion.y);
+                if (sub_sel >= 0) {
+                    ov_sel = ctx_open;   // hovering the panel: keep the
+                } else if (ov_sel >= 0) { // parent row lit, panel open
+                    if (ov_sel <= 5) open_cascade(ov_sel);
+                    else ctx_open = -1;
+                } else {
+                    ctx_open = -1;       // left both: cascade closes
+                }
+            }
+            if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1) {
+                int x = e.button.x, y = e.button.y;
+                // TrackPopupMenu behavior: a left click outside the menu
+                // and its open panel dismisses everything and is consumed
+                // (the PC reference closes on LMB, not only on RMB)
+                bool in_menu = x >= ctx_x && x < ctx_x + CTX_W &&
+                               y >= ctx_y && y < ctx_y + CTX_H;
+                bool in_panel = false;
+                if (ctx_open >= 0) {
+                    SDL_Rect r = ctx_sub_rect();
+                    in_panel = x >= r.x && x < r.x + r.w && y >= r.y &&
+                               y < r.y + r.h;
+                }
+                if (!in_menu && !in_panel) {
+                    overlay = Ov::None;
+                    ctx_open = sub_sel = ov_sel = -1;
+                    return;
+                }
+                ov_sel = ctx_row(x, y);
+                sub_sel = ctx_sub_row(x, y);
+                if (sub_sel >= 0) ov_sel = ctx_open;
+            }
+            if (e.type == SDL_MOUSEBUTTONUP && e.button.button == 1) {
+                int srow = ctx_sub_row(e.button.x, e.button.y);
+                if (srow >= 0 && srow == sub_sel) {
+                    if (ctx_open >= 4) {        // slot picked in the cascade
+                        confirm_kind = ov_slot_mode - 1;   // 0 save / 1 load
+                        confirm_slot = srow + 1;
+                        confirm_on_yes = false;
+                        overlay = Ov::Confirm;
+                        ctx_open = sub_sel = -1;
+                    } else {
+                        ctx_apply_option(ctx_open, srow);  // keep the menu
+                    }
+                    return;
+                }
+                int item = ctx_row(e.button.x, e.button.y);
+                if (item >= 0 && item == ov_sel) {
+                    if (item <= 5) {      // submenu rows: the panel is the UI
+                        open_cascade(item);
+                        return;
+                    }
+                    overlay = Ov::None;
+                    ctx_open = sub_sel = -1;
+                    switch (item) {
+                    case 6: {            // ヘルプ: WinHelp("SM.HLP") in the
+                        // original — an external Windows help file. Try the
+                        // system viewer on the game's own SM.HLP; without
+                        // it fall back to the in-engine help screen
+                        // (sf-029, the title menu's 補足説明)
+                        bool opened = false;
+                        for (const char* rel :
+                             {"/SM.HLP", "/16Bit/SM.HLP", "/8Bit/SM.HLP"}) {
+                            std::string p = game_dir + rel;
+                            if (file_exists(p)) {
+                                std::string cmd =
+                                    "xdg-open '" + p + "' 2>/dev/null &";
+                                if (std::system(cmd.c_str()) == 0) {
+                                    opened = true;
+                                    log("help: launched " + p);
+                                    break;
+                                }
+                            }
+                        }
+                        if (!opened) {
+                            sys_screen = 15;
+                            sel.active = true;
+                            sel.title.clear();
+                            run_selector();
+                            sys_screen = 0;
+                            sel.active = false;
+                        }
+                        break;
+                    }
+                    case 7:            // 終了 -> «Return "Main Title"?» (tf-001)
+                        confirm_kind = 3;
+                        confirm_slot = 0;
+                        confirm_on_yes = false;
+                        overlay = Ov::Confirm;
+                        break;
+                    }
+                }
             }
             if (e.type == SDL_KEYDOWN) {
                 SDL_Keysym k = e.key.keysym;
-                if (k.sym == SDLK_UP) ov_sel = ov_sel < 0 ? SLOT_N - 1 : (ov_sel + SLOT_N - 1) % SLOT_N;
-                if (k.sym == SDLK_DOWN) ov_sel = ov_sel < 0 ? 0 : (ov_sel + 1) % SLOT_N;
-                if ((k.sym == SDLK_RETURN || k.sym == SDLK_KP_ENTER ||
-                     k.sym == SDLK_SPACE) && ov_sel >= 0) {
-                    SDL_Event fake;
-                    std::memset(&fake, 0, sizeof fake);
-                    fake.type = SDL_MOUSEBUTTONUP;
-                    fake.button.button = 1;
-                    handle_overlay_event(fake);
+                if (k.sym == SDLK_UP || k.sym == SDLK_DOWN) {
+                    int d = (k.sym == SDLK_UP) ? -1 : 1;
+                    if (ctx_open >= 4 && sub_sel >= 0) {
+                        // focus inside the slot cascade: move between the
+                        // FILE rows (Win32 submenu item navigation)
+                        sub_sel = (sub_sel + d + SLOT_N) % SLOT_N;
+                    } else {
+                        // parent rows: 0..7; rows 4/5 just reveal their
+                        // cascade, arrows keep moving (like Win32)
+                        ov_sel = ov_sel < 0 ? (d > 0 ? 0 : CTX_N - 1)
+                                            : (ov_sel + d + CTX_N) % CTX_N;
+                        if (ov_sel <= 5) open_cascade(ov_sel);
+                        else ctx_open = -1;
+                        sub_sel = -1;
+                    }
                 }
-                if (k.sym == SDLK_ESCAPE) overlay = Ov::None;
+                if ((k.sym == SDLK_RETURN || k.sym == SDLK_KP_ENTER ||
+                     k.sym == SDLK_SPACE)) {
+                    if (ctx_open >= 4 && sub_sel >= 0) {
+                        // pick the hovered slot row
+                        SDL_Event fake;
+                        std::memset(&fake, 0, sizeof fake);
+                        fake.type = SDL_MOUSEBUTTONUP;
+                        fake.button.button = 1;
+                        SDL_Rect box = ctx_sub_rect();
+                        fake.button.x = box.x + 180;
+                        fake.button.y = box.y + sub_sel * SLOT_ROW_H +
+                                        SLOT_ROW_H / 2;
+                        handle_overlay_event(fake);
+                    } else if (ov_sel >= 4 && ov_sel <= 5) {
+                        // ENTER on セーブ/ロード: enter the cascade (Win32
+                        // opens the submenu on the item and focuses it)
+                        open_cascade(ov_sel);
+                        sub_sel = 0;
+                    } else if (ov_sel >= 0) {
+                        // synthesise a click at the row's center so the
+                        // mouse-path handling above runs verbatim
+                        SDL_Event fake;
+                        std::memset(&fake, 0, sizeof fake);
+                        fake.type = SDL_MOUSEBUTTONUP;
+                        fake.button.button = 1;
+                        fake.button.x = ctx_x + CTX_W / 2;
+                        fake.button.y =
+                            ctx_y + ov_sel * CTX_ROW_H + CTX_ROW_H / 2;
+                        handle_overlay_event(fake);
+                    }
+                }
+                if (k.sym == SDLK_ESCAPE) {
+                    if (ctx_open >= 4 && sub_sel >= 0)
+                        sub_sel = -1;   // leave the cascade, menu stays
+                    else {
+                        overlay = Ov::None;
+                        ctx_open = sub_sel = -1;
+                    }
+                }
             }
-            if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 3)
-                overlay = Ov::None;
+            if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 3) {
+                overlay = Ov::None;   // right click closes
+                ctx_open = sub_sel = -1;
+            }
             return;
         }
         if (overlay == Ov::Confirm) {
@@ -1585,6 +1957,7 @@ struct GameHost : Host {
                     if (yes) {
                         if (confirm_kind == 0) save_game(confirm_slot);
                         else if (confirm_kind == 1) just_loaded = load_game(confirm_slot);
+                        else if (confirm_kind == 3) to_title = true;
                         else quit_requested = true;
                     }
                 } else {
@@ -1602,6 +1975,7 @@ struct GameHost : Host {
                     if (yes) {
                         if (confirm_kind == 0) save_game(confirm_slot);
                         else if (confirm_kind == 1) just_loaded = load_game(confirm_slot);
+                        else if (confirm_kind == 3) to_title = true;
                         else quit_requested = true;
                     }
                 }
@@ -1621,6 +1995,75 @@ struct GameHost : Host {
     }
 
     // ---------------- selector event loop (blocks until chosen) ------------
+    // system-screen input (types 12..15), shared by run_selector and the
+    // flowtest's direct event injection: 0 = keep waiting, 1 = close the
+    // screen (戻る/ESC), 2 = a save was loaded from the type-14 list
+    int handle_sys_event(const SDL_Event& e) {
+        // the 戻る button closes (types 13..15); type 12 has no button
+        if (e.type == SDL_MOUSEMOTION) {
+            bool inside = e.motion.x >= SB_X && e.motion.x < SB_X + SB_W &&
+                          e.motion.y >= SB_Y && e.motion.y < SB_Y + SB_H;
+            sys_btn_on = menu_mouse_down && inside;
+        }
+        if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1) {
+            menu_mouse_down = true;
+            sys_btn_on = e.button.x >= SB_X && e.button.x < SB_X + SB_W &&
+                         e.button.y >= SB_Y && e.button.y < SB_Y + SB_H;
+            // type-14: remember the pill under the press (click = press +
+            // release over the same slot)
+            sys_slot = (sys_screen == 14)
+                           ? load_slot_at(e.button.x, e.button.y)
+                           : -1;
+        }
+        if (e.type == SDL_MOUSEBUTTONUP && e.button.button == 1) {
+            bool was_on = sys_btn_on;
+            menu_mouse_down = false;
+            sys_btn_on = false;
+            if (was_on) return 1;
+            // type-14 list: releasing over a held occupied pill raises the
+            // lf-001 confirm (original: 0x40c1a0 'load' -> YES = 0x408220);
+            // empty pills stay inert like the original's greyed items
+            if (sys_screen == 14 && sys_slot >= 0 &&
+                load_slot_at(e.button.x, e.button.y) == sys_slot &&
+                slot_cache[sys_slot].exists) {
+                confirm_kind = 1;       // lf-001 «load?»
+                confirm_slot = sys_slot + 1;
+                confirm_on_yes = false;
+                overlay = Ov::Confirm;
+            }
+            sys_slot = -1;
+        }
+        if (e.type == SDL_KEYDOWN) {
+            // system screens: ESC closes; the config screen also takes the
+            // settings keys (see draw_selector)
+            SDL_Keysym k = e.key.keysym;
+            if (k.sym == SDLK_ESCAPE) return 1;
+            if (sys_screen == 13) {
+                if (k.sym == SDLK_f) {
+                    cfg_fullscreen = !cfg_fullscreen;
+                    if (window)
+                        SDL_SetWindowFullscreen(
+                            window, cfg_fullscreen
+                                        ? SDL_WINDOW_FULLSCREEN_DESKTOP
+                                        : 0);
+                } else if (k.sym == SDLK_m) {
+                    // 効果音 (SE) only — BGM has its own toggle
+                    cfg_sound = !cfg_sound;
+                } else if (k.sym == SDLK_b) {
+                    cfg_bgm = !cfg_bgm;
+                    if (cfg_bgm) {
+                        if (cur_cd_track > 1) bgm_play(cur_cd_track, true);
+                    } else {
+                        audio.stop_bgm();
+                    }
+                } else if (k.sym >= SDLK_1 && k.sym <= SDLK_4) {
+                    cfg_speed = k.sym - SDLK_1;
+                }
+            }
+        }
+        return 0;
+    }
+
     int run_selector() {
         if (headless) return sprite_menu ? 1 : (sel.sel >= 0 ? sel.sel + 1 : 1);
         Uint32 t0 = SDL_GetTicks();
@@ -1637,6 +2080,17 @@ struct GameHost : Host {
             while (SDL_PollEvent(&e)) {
                 if (e.type == SDL_QUIT)
                     return sprite_menu ? MM_N : (sel.sel >= 0 ? sel.sel + 1 : 1);
+                // the type-14 load list raises the lf-001 confirm dialog
+                // (0x40c1a0 'load' -> 0x408220 load, like the cascade);
+                // once YES has loaded, leave for the restored position
+                if (overlay != Ov::None) {
+                    handle_overlay_event(e);
+                    if (overlay == Ov::None && just_loaded) {
+                        just_loaded = false;
+                        return 2;
+                    }
+                    continue;
+                }
                 if (e.type == SDL_KEYDOWN && sprite_menu) {
                     // image menu: cycle the six hit rects, Enter picks
                     // (mouse-only in the original; keys are a port convenience)
@@ -1699,48 +2153,11 @@ struct GameHost : Host {
                     menu_mouse_down = false;
                     if (sel.sel >= 0) return sel.sel + 1;
                 }
-                // ---- system screens: the 戻る button closes (types 13..15);
-                // type 12 has no button — ESC closes.
-                if (e.type == SDL_MOUSEMOTION && sys_screen) {
-                    bool inside = e.motion.x >= SB_X && e.motion.x < SB_X + SB_W &&
-                                  e.motion.y >= SB_Y && e.motion.y < SB_Y + SB_H;
-                    sys_btn_on = menu_mouse_down && inside;
-                }
-                if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1 &&
-                    sys_screen) {
-                    menu_mouse_down = true;
-                    sys_btn_on = e.button.x >= SB_X && e.button.x < SB_X + SB_W &&
-                                  e.button.y >= SB_Y && e.button.y < SB_Y + SB_H;
-                }
-                if (e.type == SDL_MOUSEBUTTONUP && e.button.button == 1 &&
-                    sys_screen) {
-                    bool was_on = sys_btn_on;
-                    menu_mouse_down = false;
-                    sys_btn_on = false;
-                    if (was_on) return 1;
-                }
-                if (e.type == SDL_KEYDOWN && sys_screen) {
-                    // system screens: ESC closes; the config screen also
-                    // takes the settings keys (see draw_selector)
-                    SDL_Keysym k = e.key.keysym;
-                    if (k.sym == SDLK_ESCAPE) return 1;
-                    if (sys_screen == 13) {
-                        if (k.sym == SDLK_f) {
-                            cfg_fullscreen = !cfg_fullscreen;
-                            if (window)
-                                SDL_SetWindowFullscreen(
-                                    window, cfg_fullscreen
-                                                ? SDL_WINDOW_FULLSCREEN_DESKTOP
-                                                : 0);
-                        } else if (k.sym == SDLK_m) {
-                            cfg_sound = !cfg_sound;
-                            if (!cfg_sound) audio.stop_bgm();
-                            else if (cur_cd_track > 1) bgm_play(cur_cd_track, true);
-                        } else if (k.sym >= SDLK_1 && k.sym <= SDLK_4) {
-                            cfg_speed = k.sym - SDLK_1;
-                        }
-                    }
-                    continue;
+                // ---- system screens: shared handler (see handle_sys_event)
+                if (sys_screen) {
+                    int r = handle_sys_event(e);
+                    if (r) return r;
+                    if (e.type == SDL_KEYDOWN) continue;
                 }
                 // ---- name entry (CTextWindow): press-style hover like
                 // the rest (0x40d284/0x40d301 read the [+0xe0] flag);
@@ -1977,7 +2394,7 @@ int main(int argc, char** argv) {
     std::string entry_arg = "start", dialect_arg = "auto", enc_arg = "auto";
     int headless_clicks = 0, scale = 1, delay_ms = 0, menu_choice = 0;
     int load_slot = 0;
-    bool savetest = false;
+    bool savetest = false, flowtest = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -1995,11 +2412,12 @@ int main(int argc, char** argv) {
         else if (a == "--encoding") enc_arg = next();      // auto|cp932|cp1251
         else if (a == "--load-slot") load_slot = std::atoi(next().c_str());
         else if (a == "--savetest") savetest = true;
+        else if (a == "--flowtest") flowtest = true;
         else if (a == "--help") {
             std::printf("fgos [--gamedir DIR] [--entry NAME] [--dialect auto|fgos|cc] "
                         "[--encoding auto|cp932|cp1251] [--font TTF] [--headless N] "
                         "[--scale N] [--screenshot-dir DIR] [--surname X] [--given Y] [--delay ms] "
-                        "[--menu-choice 1-6] [--load-slot N] [--savetest]\n"
+                        "[--menu-choice 1-6] [--load-slot N] [--savetest] [--flowtest]\n"
                         "  --menu-choice: headless only — first main-menu pick\n"
                         "  (2=load 3=omake 4=config 5=help) to smoke-test screens\n"
                         "  --load-slot N: load ./System/GAMEn.sav right after boot\n"
@@ -2090,11 +2508,11 @@ int main(int argc, char** argv) {
         host.load_ui_sprites();
     else
         std::printf("fgos: system.fgf not found (no click indicator)\n");
-    // save/load/quit confirm archives (svf-/lf-/qf- sprites)
+    // save/load/quit/title confirm archives (svf-/lf-/qf-/tf- sprites)
     {
-        struct { FGFArchive* arc; const char* name; } conf_arch[3] = {
+        struct { FGFArchive* arc; const char* name; } conf_arch[4] = {
             {&host.save_fgf, "save"}, {&host.load_fgf, "load"},
-            {&host.quit_fgf, "quit"}};
+            {&host.quit_fgf, "quit"}, {&host.title_fgf, "title"}};
         for (auto& ca : conf_arch) {
             std::string p16 = game_dir + "/16Bit/" + ca.name + ".fgf";
             std::string p8 = game_dir + "/8Bit/" + ca.name + ".fgf";
@@ -2122,9 +2540,13 @@ int main(int argc, char** argv) {
         if (!find_gothic_font(gothic)) gothic = font_path;
         if (!host.font_cand.load(gothic, 18.0f, 20, Font::RENDER_CRISP))
             host.font_cand.load(font_path, 18.0f, 20, Font::RENDER_CRISP);
-        // save-slot data: same face, antialiased
-        if (!host.font_slot.load(gothic, 18.0f, 20, Font::RENDER_AA))
-            host.font_slot.load(font_path, 18.0f, 20, Font::RENDER_AA);
+        // save-slot data: mincho ~14px like the original's GDI menu text
+        // (MS Mincho is the game's only font, FORMATS §3.2.2); the type-14
+        // list uses ~16px labels + 13px data (the data must fit the pill —
+        // the user's requested fix; the PC's own time overflows)
+        host.font_slot.load(font_path, 14.0f, 16, Font::RENDER_AA);
+        host.font_slot_big.load(font_path, 16.0f, 18, Font::RENDER_AA);
+        host.font_slot_s.load(font_path, 13.0f, 15, Font::RENDER_AA);
     }
     if (!surname_arg.empty()) interp.surname = utf8_to_utf32(surname_arg);
     if (!given_arg.empty()) interp.given_name = utf8_to_utf32(given_arg);
@@ -2166,6 +2588,207 @@ int main(int argc, char** argv) {
         return ok ? 0 : 1;
     }
 
+    // ---- headless: context-menu flow test (real event chains) ----
+    // The overlay screenshots set overlay states directly; this drives the
+    // actual handle_overlay_event paths — hover, click, confirm — that the
+    // windowed build uses, and verifies each chain end to end.
+    if (flowtest && host.headless) {
+        StepResult r = StepResult::Continue;
+        while (r == StepResult::Continue) r = interp.step();
+        int fails = 0, cases = 0;
+        auto check = [&](const char* name, bool ok) {
+            cases++;
+            if (!ok) {
+                fails++;
+                std::printf("  FAIL: %s\n", name);
+            }
+        };
+        auto send = [&](Uint32 type, int x, int y, uint8_t btn = 1) {
+            SDL_Event e;
+            std::memset(&e, 0, sizeof e);
+            e.type = type;
+            if (type == SDL_MOUSEMOTION) {
+                e.motion.x = x;
+                e.motion.y = y;
+            } else {
+                e.button.button = btn;
+                e.button.x = x;
+                e.button.y = y;
+            }
+            host.handle_overlay_event(e);
+        };
+        auto click = [&](int x, int y) {
+            send(SDL_MOUSEMOTION, x, y);
+            send(SDL_MOUSEBUTTONDOWN, x, y);
+            send(SDL_MOUSEBUTTONUP, x, y);
+        };
+        // reference state at the first reading wait
+        std::string ref_script = interp.current_file();
+        int ref_node = interp.node_index();
+        size_t ref_lines = host.nvl.size();
+
+        // ---- T1: セーブ slot 3 through the full cascade chain ----
+        // menu at (100,100): the 360-wide cascade fits flush right
+        host.open_ctx_menu(100, 100);
+        send(SDL_MOUSEMOTION, 150, 100 + 4 * 20 + 10);   // hover セーブ
+        check("hover セーブ opens slot cascade",
+              host.ctx_open == 4 && host.ov_slot_mode == 1 &&
+                  host.overlay == GameHost::Ov::Ctx);
+        // cascade marble: {200, 180, 310, 200}; slot row 2 = ファイル 3
+        int sx = 200 + 180, sy = 180 + 2 * 20 + 10;
+        click(sx, sy);
+        check("click slot 3 -> Confirm",
+              host.overlay == GameHost::Ov::Confirm && host.confirm_kind == 0 &&
+              host.confirm_slot == 3);
+        click(200 + 10 + 50, 292 + 12);             // YES center
+        check("YES -> saved, menu closed",
+              host.overlay == GameHost::Ov::None);
+        host.nvl.clear();
+        check("GAME3.sav content restores state",
+              host.load_game(3) && host.nvl.size() == ref_lines &&
+              interp.current_file() == ref_script &&
+              interp.node_index() == ref_node);
+
+        // ---- T2: ロード slot 3 through the cascade ----
+        host.open_ctx_menu(100, 100);
+        send(SDL_MOUSEMOTION, 150, 100 + 5 * 20 + 10);   // hover ロード
+        check("hover ロード opens slot cascade",
+              host.ctx_open == 5 && host.ov_slot_mode == 2);
+        click(sx, 200 + 2 * 20 + 10);   // row 2, load cascade top=200
+        check("click slot 3 -> Confirm(load)",
+              host.overlay == GameHost::Ov::Confirm && host.confirm_kind == 1);
+        host.just_loaded = false;
+        click(200 + 10 + 50, 292 + 12);
+        check("YES -> loaded",
+              host.overlay == GameHost::Ov::None && host.just_loaded &&
+              host.nvl.size() == ref_lines);
+        std::remove(host.sav_path("GAME3.sav").c_str());
+
+        // ---- T3: ヘルプ (selector runs headless, state must reset) ----
+        host.open_ctx_menu(300, 200);
+        click(350, 200 + 6 * 20 + 10);
+        check("click ヘルプ -> back to scene",
+              host.overlay == GameHost::Ov::None && host.sys_screen == 0);
+
+        // ---- T4: 終了 -> tf-001 confirm -> YES returns to title ----
+        host.open_ctx_menu(300, 200);
+        click(350, 200 + 7 * 20 + 10);
+        check("click 終了 -> Confirm(title)",
+              host.overlay == GameHost::Ov::Confirm && host.confirm_kind == 3);
+        host.to_title = false;
+        click(200 + 10 + 50, 292 + 12);
+        check("YES -> to title requested",
+              host.overlay == GameHost::Ov::None && host.to_title &&
+                  !host.quit_requested);
+        host.to_title = false;
+
+        // ---- T5: NO button cancels the title return ----
+        host.open_ctx_menu(300, 200);
+        click(350, 200 + 7 * 20 + 10);
+        click(200 + 130 + 50, 292 + 12);            // NO center
+        check("NO -> cancel", host.overlay == GameHost::Ov::None &&
+                                  !host.to_title && !host.quit_requested);
+
+        // ---- T5b: window-close quit (qf-001) -> YES quits ----
+        host.confirm_kind = 2;                      // the X-button path
+        host.confirm_slot = 0;
+        host.confirm_on_yes = false;
+        host.overlay = GameHost::Ov::Confirm;
+        click(200 + 10 + 50, 292 + 12);
+        check("quit confirm YES -> quit requested",
+              host.overlay == GameHost::Ov::None && host.quit_requested &&
+                  !host.to_title);
+        host.quit_requested = false;
+
+        // ---- T6: cascade options still apply through events ----
+        host.open_ctx_menu(300, 200);
+        send(SDL_MOUSEMOTION, 350, 200 + 3 * 20 + 10);   // hover BGM
+        check("hover BGM opens panel", host.ctx_open == 3);
+        click(460, 200 + 3 * 20 + 2 + 20 + 10);     // OFF row of the panel
+        check("BGM OFF applies, menu stays",
+              !host.cfg_bgm && host.overlay == GameHost::Ov::Ctx);
+        click(460, 200 + 3 * 20 + 2 + 10);          // ON row
+        check("BGM ON applies", host.cfg_bgm);
+
+        // ---- T7: right-click closes the menu ----
+        send(SDL_MOUSEBUTTONDOWN, 350, 290, 3);
+        check("right-click closes", host.overlay == GameHost::Ov::None);
+
+        // ---- T8: fullscreen load list (window type 14, the main menu's
+        // つづきから): pills render text + the green sphere, a click on an
+        // occupied pill raises lf-001 and YES loads ----
+        {
+            // open the screen the way the script does (show_menu 14);
+            // headless run_selector returns at once, so drive the state
+            // directly like the overlay tests do. T2 removed GAME3.sav —
+            // save it fresh so the occupied-pill path has data
+            host.save_game(3);
+            host.sys_screen = 14;
+            host.refresh_slot_cache();
+            check("T8 slot cache: GAME3.sav exists after a fresh save",
+                  host.slot_cache[2].exists);
+            // occupied pill (FILE03): green sphere branch + text drawn
+            // without crashing — verify via the hit test geometry
+            check("T8 pill hit test",
+                  host.load_slot_at(47 + 100, 105 + 2 * 50 + 10) == 2 &&
+                  host.load_slot_at(343 + 100, 105 + 10) == 5 &&
+                  host.load_slot_at(47 + 100, 105 + 10) == 0 &&
+                  host.load_slot_at(10, 10) == -1);
+            // click FILE03: press + release over the pill -> lf-001
+            send(SDL_MOUSEBUTTONDOWN, 47 + 100, 105 + 2 * 50 + 10);
+            send(SDL_MOUSEBUTTONUP, 47 + 100, 105 + 2 * 50 + 10);
+            check("T8 occupied pill -> Confirm(load)",
+                  host.overlay == GameHost::Ov::Confirm &&
+                  host.confirm_kind == 1 && host.confirm_slot == 3);
+            host.just_loaded = false;
+            click(200 + 10 + 50, 292 + 12);         // YES
+            check("T8 YES -> loaded from the list",
+                  host.overlay == GameHost::Ov::None && host.just_loaded &&
+                  host.nvl.size() == ref_lines);
+            host.just_loaded = false;
+            // empty pill: inert, no confirm
+            send(SDL_MOUSEBUTTONDOWN, 47 + 100, 105 + 3 * 50 + 10);
+            send(SDL_MOUSEBUTTONUP, 47 + 100, 105 + 3 * 50 + 10);
+            check("T8 empty pill stays inert",
+                  host.overlay == GameHost::Ov::None &&
+                  !host.slot_cache[3].exists);
+            host.sys_screen = 0;
+            std::remove(host.sav_path("GAME3.sav").c_str());
+        }
+
+        // ---- T9: cascade placement + hover highlight + LMB dismiss ----
+        {
+            // menu opened low (the text-window area, the common case):
+            // the slot cascade slides up just enough to fit — panel top
+            // at H-201 = 279, not the old full flip to item_top-201
+            host.open_ctx_menu(300, 320);   // clamps to (300,320)
+            send(SDL_MOUSEMOTION, 350, 320 + 5 * 20 + 10);  // hover ロード
+            SDL_Rect cb = host.ctx_sub_rect();
+            check("T9 low menu: cascade slides to the screen bottom",
+                  cb.y == 480 - 201 && host.ctx_open == 5);
+            // hover slot row 2 inside it: the white-label strip state
+            send(SDL_MOUSEMOTION, cb.x + 180, cb.y + 2 * 20 + 10);
+            check("T9 hover slot row sets sub_sel",
+                  host.sub_sel == 2 && host.ov_sel == 5);
+            // LMB outside the menu and panel: dismisses (TrackPopupMenu)
+            send(SDL_MOUSEBUTTONDOWN, 60, 60);
+            send(SDL_MOUSEBUTTONUP, 60, 60);
+            check("T9 LMB outside closes the menu",
+                  host.overlay == GameHost::Ov::None &&
+                  host.ctx_open == -1 && host.sub_sel == -1);
+            // LMB on a menu row still works: reopen, press ヘルプ row
+            host.open_ctx_menu(300, 200);
+            send(SDL_MOUSEBUTTONDOWN, 350, 200 + 6 * 20 + 10);
+            send(SDL_MOUSEBUTTONUP, 350, 200 + 6 * 20 + 10);
+            check("T9 LMB inside still routes rows",
+                  host.overlay == GameHost::Ov::None && host.sys_screen == 0);
+        }
+
+        std::printf("FLOWTEST %s: %d/%d cases\n",
+                    fails ? "FAIL" : "PASS", cases - fails, cases);
+        return fails ? 1 : 0;
+    }
+
     // ---- main loop ----
     if (host.headless) {
         host.sel.active = false;
@@ -2181,18 +2804,71 @@ int main(int argc, char** argv) {
                 host.waiting_click = true;   // indicator visible in shots
                 host.wait_page_end = interp.wait_page_end();
                 if (ov_shots && clicks == 0) {
-                    host.overlay = GameHost::Ov::Ctx;
+                    // exercise the open-at-click path: a low-right click
+                    // point, clamped against the screen edge
+                    host.open_ctx_menu(660, 380);   // clamps to (540, 320)
                     host.ov_sel = 4;             // hover セーブ
                     host.screenshot("ov_menu");
+                    host.overlay = GameHost::Ov::None;
+                    host.open_ctx_menu(480, 120);   // free-floating position
+                    host.screenshot("ov_menu_pos");
+                    // hover cascades: settings items open option panels
+                    // (sf-023) flush right of the menu at the hovered row
+                    host.open_ctx_menu(200, 100);
+                    host.ov_sel = 3;             // BGM -> ON/OFF panel
+                    host.ctx_open = 3;
+                    host.screenshot("ov_sub_bgm");
+                    host.ov_sel = 1;             // メッセージ -> 4 speeds
+                    host.ctx_open = 1;
+                    host.screenshot("ov_sub_msg");
+                    host.ov_sel = 0;             // スクリーン -> fullscreen/window
+                    host.ctx_open = 0;
+                    host.screenshot("ov_sub_scr");
+                    host.ov_sel = 3;             // hover OFF inside the BGM
+                    host.ctx_open = 3;           // panel: col1 tint over the
+                    host.sub_sel = 1;            // dim base, ON keeps the check
+                    host.screenshot("ov_sub_hover");
+                    host.sub_sel = -1;
+                    host.overlay = GameHost::Ov::None;
+                    // slot cascades: hovering セーブ/ロード opens the
+                    // 10-slot list (the 310x200 marble strip panel)
+                    host.open_ctx_menu(60, 100);
+                    host.ov_sel = 4;             // セーブ -> save slots
+                    host.ctx_open = 4;
                     host.ov_slot_mode = 1;
                     host.refresh_slot_cache();
-                    host.overlay = GameHost::Ov::SlotList;
-                    host.ov_sel = 0;
-                    host.screenshot("ov_slots");
+                    host.sub_sel = 0;            // hover ファイル 1
+                    host.screenshot("ov_slots_save");
+                    // load cascade replicating the PC reference capture:
+                    // menu at (288,277) -> panel slides to the right
+                    // screen edge (x=329); with the menu this low the
+                    // panel slides up just enough to fit (top = 279)
+                    host.open_ctx_menu(288, 277);
+                    host.ov_sel = 5;             // ロード -> load slots
+                    host.ctx_open = 5;
+                    host.ov_slot_mode = 2;
+                    host.refresh_slot_cache();
+                    host.sub_sel = 2;            // hover ファイル 3
+                    host.screenshot("ov_slots_load");
+                    // the PC hover capture: menu at the bottom of the
+                    // screen, cascade low, ファイル 1 hovered — its label
+                    // strip comes from sf-026 (white) and the data text
+                    // draws white
+                    host.open_ctx_menu(300, 320);
+                    host.ov_sel = 5;
+                    host.ctx_open = 5;
+                    host.ov_slot_mode = 2;
+                    host.sub_sel = 0;            // hover ファイル 1
+                    host.screenshot("ov_slots_hover");
+                    host.ctx_open = host.sub_sel = -1;
+                    host.overlay = GameHost::Ov::None;
                     host.confirm_kind = 0;
                     host.confirm_slot = 1;
                     host.overlay = GameHost::Ov::Confirm;
                     host.screenshot("ov_confirm");
+                    host.confirm_kind = 3;       // «Return "Main Title"?»
+                    host.overlay = GameHost::Ov::Confirm;
+                    host.screenshot("ov_confirm_title");
                     host.overlay = GameHost::Ov::None;
                 }
                 if (clicks == 0) host.screenshot("first_text");
@@ -2212,9 +2888,30 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // ---- game session — re-entered when the player returns to the title
+    // (終了 -> tf-001 «Return "Main Title"?» YES): a fresh interpreter run
+    // of the entry script, whose :HEAD shows the main menu again
+    for (bool again = false;; again = true) {
+    if (again) {
+        host.to_title = false;
+        host.overlay = GameHost::Ov::None;
+        host.nvl.clear();
+        host.text_hidden = false;
+        host.auto_mode = false;
+        host.just_loaded = false;
+        host.sys_screen = 0;
+        host.quit_requested = false;
+        if (!interp.boot(game_dir, entry_arg, dialect, enc)) {
+            std::fprintf(stderr, "fgos: cannot reload entry script '%s'\n",
+                         entry_arg.c_str());
+            return 1;
+        }
+        host.show_toolbar = interp.dialect() != Dialect::CC;
+    }
     StepResult r = StepResult::Continue;
     for (;;) {
         if (r == StepResult::Ended) break;
+        if (host.to_title) break;   // tf-001 YES: back to the title screen
         if (r == StepResult::Continue) {
             host.waiting_click = false;
             r = interp.step();
@@ -2270,7 +2967,21 @@ int main(int argc, char** argv) {
                             (unsigned)ADV_MS[host.cfg_speed];
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
-            if (e.type == SDL_QUIT) { host.persist_system_sav(); return 0; }
+            if (e.type == SDL_QUIT) {
+                // the original asks on window close: qf-001
+                // «サディスティックメディスンを終了しますか？ Quit
+                // "SADISTIC MEDICINE" ?» — plain exit outside menu-able
+                // states (mid-fade etc.)
+                if (host.overlay == GameHost::Ov::None && host.ctx_allowed) {
+                    host.confirm_kind = 2;
+                    host.confirm_slot = 0;
+                    host.confirm_on_yes = false;
+                    host.overlay = GameHost::Ov::Confirm;
+                    continue;
+                }
+                host.persist_system_sav();
+                return 0;
+            }
             // ---- save-system overlays own all input while open ----
             if (host.overlay != GameHost::Ov::None) {
                 host.handle_overlay_event(e);
@@ -2280,13 +2991,19 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
+            if (e.type == SDL_MOUSEMOTION) {
+                host.mouse_x = e.motion.x;
+                host.mouse_y = e.motion.y;
+            }
             if (e.type == SDL_KEYDOWN) {
                 SDL_Keysym k = e.key.keysym;
                 if (k.sym == SDLK_ESCAPE) {
                     if (host.ctx_allowed) {
                         // ESC at a reading wait: open the right-click menu
-                        host.overlay = GameHost::Ov::Ctx;
-                        host.ov_sel = -1;
+                        // at the last mouse position (centered if none)
+                        host.open_ctx_menu(
+                            host.mouse_x >= 0 ? host.mouse_x : 320,
+                            host.mouse_y >= 0 ? host.mouse_y : 240);
                         continue;
                     }
                     host.persist_system_sav();
@@ -2297,9 +3014,9 @@ int main(int argc, char** argv) {
             }
             if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 3 &&
                 host.ctx_allowed) {
-                // right click while reading: context menu (sf-022)
-                host.overlay = GameHost::Ov::Ctx;
-                host.ov_sel = -1;
+                // right click while reading: the menu opens AT the click
+                // point, like the PC reference (any screen position)
+                host.open_ctx_menu(e.button.x, e.button.y);
                 continue;
             }
             if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1) {
@@ -2351,9 +3068,11 @@ int main(int argc, char** argv) {
             SDL_Delay(10);
         }
     }
+    if (host.to_title) continue;   // restart the session at the title
     host.present();
     std::printf("fgos: script chain ended (%s), %d steps\n",
                 interp.current_file().c_str(), interp.steps_done);
     host.persist_system_sav();
     return 0;
+    }
 }

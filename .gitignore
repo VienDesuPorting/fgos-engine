@@ -1,5 +1,4 @@
 
-!docs/img/*.png
 # build
 # game data — never commit
 # local extracted SDL dev package
@@ -27,3 +26,13 @@ tools/winmm_proxy/mci_harness.exe
 tools/winmm_proxy/test_router
 tools/winmm_proxy/winmm.dll
 tools/winmm_proxy/winmm_proxy.lib
+
+# doc screenshots are repo content — negation must come AFTER *.png
+!docs/img/*.png
+
+# sandbox workspace dirs — never part of the repo
+/work/
+/skills/
+/scripts/
+/download/
+/upload/

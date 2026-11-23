@@ -36,6 +36,7 @@ add_executable(fgos
     src/ogg.cpp
     src/text.cpp
     src/script.cpp
+    src/sav.cpp
 )
 target_include_directories(fgos PRIVATE src third_party)
 if(TARGET PkgConfig::SDL2)
