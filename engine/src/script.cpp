@@ -730,7 +730,13 @@ StepResult Interpreter::step() {
         return StepResult::Continue;
     }
     if (up == "MVP") {
-        host_.log("MVP (movie): " + rest + " — video playback not implemented yet");
+        // MVP <name> — play <name>.avi (opcode 24; Fgos.exe @0x410840:
+        // sprintf("%s.avi") into the fullscreen MOVIE2 window). The name
+        // is the first token of the rest ("MVP ending" -> ending.avi).
+        std::string name = rest;
+        size_t sp = name.find_first_of(" \t");
+        if (sp != std::string::npos) name.resize(sp);
+        host_.movie_play(name, 0);
         return StepResult::Continue;
     }
 

@@ -90,10 +90,17 @@ bool Audio::play(Slot slot, const std::string& path, bool loop) {
     } else if (!parse_wav(raw, rate, ch, bits, smp)) {
         return false;
     }
+    return play_pcm(slot, std::move(smp), rate, ch, loop);
+}
+
+bool Audio::play_pcm(Slot slot, std::vector<int16_t> samples, int rate, int ch,
+                     bool loop) {
+    if (slot < 0 || slot >= N_SLOTS || rate <= 0 || ch <= 0) return false;
     Channel& c = ch_[slot];
     lock();
-    c.samples = std::move(smp);
-    c.rate = rate; c.ch = ch;
+    c.samples = std::move(samples);
+    c.rate = rate;
+    c.ch = ch;
     c.step_q8 = out_rate_ ? (uint32_t)(((uint64_t)rate << 8) / out_rate_) : 256;
     c.pos_q8 = 0;
     c.loop = loop;
@@ -103,17 +110,34 @@ bool Audio::play(Slot slot, const std::string& path, bool loop) {
 }
 
 void Audio::stop(Slot slot) {
+    if (slot < 0 || slot >= N_SLOTS) return;
     lock();
     ch_[slot].playing = false;
     ch_[slot].samples.clear();
     unlock();
 }
 
+uint64_t Audio::position_frames(Slot slot) {
+    if (slot < 0 || slot >= N_SLOTS) return 0;
+    lock();
+    uint64_t pos = ch_[slot].pos_q8 >> 8;
+    unlock();
+    return pos;
+}
+
+bool Audio::slot_playing(Slot slot) {
+    if (slot < 0 || slot >= N_SLOTS) return false;
+    lock();
+    bool p = ch_[slot].playing;
+    unlock();
+    return p;
+}
+
 void Audio::mix(uint8_t* stream, int len) {
     std::memset(stream, 0, (size_t)len);
     const int frames = len / 4;   // stereo s16 output
     int16_t* out = (int16_t*)stream;
-    for (int ci = 0; ci < 4; ci++) {
+    for (int ci = 0; ci < N_SLOTS; ci++) {
         Channel& c = ch_[ci];
         const size_t nframes = c.frames();
         if (!c.playing || !nframes) continue;

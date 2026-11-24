@@ -31,8 +31,8 @@ tools/winmm_proxy/winmm_proxy.lib
 !docs/img/*.png
 
 # sandbox workspace dirs — never part of the repo
-/work/
-/skills/
-/scripts/
-/download/
-/upload/
+/work
+/skills
+/scripts
+/download
+/upload

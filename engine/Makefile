@@ -10,7 +10,8 @@ LDFLAGS  += -L/usr/lib/x86_64-linux-gnu
 LDLIBS   += -l:libSDL2-2.0.so.0 -lm
 
 SRC = src/main.cpp src/cp932.cpp src/psf.cpp src/fgf.cpp src/bmp.cpp \
-      src/audio.cpp src/ogg.cpp src/text.cpp src/script.cpp src/sav.cpp
+      src/audio.cpp src/movie.cpp src/ogg.cpp src/text.cpp src/script.cpp \
+      src/sav.cpp
 OBJ = $(SRC:.cpp=.o)
 BIN = fgos
 

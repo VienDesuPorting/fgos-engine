@@ -18,8 +18,10 @@ namespace fgos {
 
 class Audio {
 public:
-    // CC slot numbers (Interpreter Host hooks route here)
-    enum Slot { Voice = 0, Bgm = 1, Se = 2, Se2 = 3 };
+    // CC slot numbers (Interpreter Host hooks route here); Movie is the
+    // AVI player's own channel (the original plays the movie's ADPCM
+    // track through MCI, independent of the game's CD/WAV players)
+    enum Slot { Voice = 0, Bgm = 1, Se = 2, Se2 = 3, Movie = 4, N_SLOTS = 5 };
 
     bool init();
     void shutdown();
@@ -29,6 +31,14 @@ public:
     // file on the given slot's channel. `loop` only honoured for BGM.
     bool play(Slot slot, const std::string& path, bool loop = false);
     void stop(Slot slot);
+    // pre-decoded PCM (the AVI player's ADPCM track): takes the buffer
+    bool play_pcm(Slot slot, std::vector<int16_t> samples, int rate, int ch,
+                  bool loop = false);
+    // playback position of a slot in source frames (0 if idle) and the
+    // running state — the movie player syncs video to this clock
+    uint64_t position_frames(Slot slot);
+    bool slot_playing(Slot slot);
+    bool has_device() const { return have_device_; }
     // fade the slot volume to 0 over `ms` (WVS uses a flag arg; the
     // original crossfades BGM — approximated by a hard stop for now)
     void stop(Slot slot, int /*ms*/) { stop(slot); }
@@ -62,7 +72,7 @@ private:
     void* device_ = nullptr;
     bool have_device_ = false;
     int out_rate_ = 44100;              // actual device rate after init
-    Channel ch_[4];                     // CC slots 0..3
+    Channel ch_[N_SLOTS];               // CC slots 0..3 + movie
     void lock(); void unlock();
     friend void audio_callback_trampoline(void*, uint8_t*, int);
     void mix(uint8_t* stream, int len);

@@ -14,6 +14,7 @@
 #include "bmp.h"
 #include "text.h"
 #include "audio.h"
+#include "movie.h"
 #include "util.h"
 #include "cp932.h"
 #include "name_dict.h"
@@ -63,6 +64,7 @@ struct GameHost : Host {
     DirIndex sound_dir;        // Sound/*.wav  (SE, 22050 mono)
     DirIndex cdda_dir;         // CDDA/trackNN.wav (CD-DA BGM ripped from disc)
     DirIndex se_dir;           // se/*.ogg (CC: unpacked se.pd, 44100 Vorbis)
+    DirIndex root_dir;         // game root — opening.avi, MVP "<name>.avi"
     FGFArchive event_fgf;      // 16Bit/event.fgf preferred
     FGFArchive system_fgf;     // 16Bit/system.fgf — UI sprites (sf-001/002)
     FGFArchive save_fgf;       // 16Bit/save.fgf — confirm panel + YES/NO
@@ -137,6 +139,11 @@ struct GameHost : Host {
     SDL_Surface* spr_sys_btn[4] = {};   // nullptr, sf-019, sf-028, sf-030
     int sys_screen = 0;                 // active screen type (0 = none)
     bool sys_btn_on = false;            // 戻る button pressed state
+    int cd_idx = 0;                     // omake CD track index ([obj+0x56c],
+                                        // 0-based; physical track = idx + 2)
+    bool cd_playing = false;            // omake play flag ([obj+0x570])
+    int cg_page = 0;                    // omake CG page ([obj+0x978] / 16)
+    int sys_pbtn = -1;                  // type 12: player button held down
     int menu_choice = 0;                // --menu-choice: first headless pick
     static const int SB_X = 240, SB_Y = 382, SB_W = 160, SB_H = 24;
     // type 14 (ロード) slot list: the sf-020 background carries the ten
@@ -604,6 +611,10 @@ struct GameHost : Host {
     bool waiting_click = false;            // interpreter is at WaitClick
     bool wait_page_end = false;            // TL wait (sf-001) vs TP/page (sf-002)
     Uint32 auto_wait_start = 0;            // ticks when the current wait began
+    Uint32 blink_t0 = 0;                   // wait-indicator blink anchor: the
+    bool blink_armed = false;              // original counts [obj+0xd5c] from 0
+    bool blink_page_end = false;           // at wait entry (0x40fa8a), not from
+                                           // global time — re-anchor per wait
 
     static const int TB_Y = 456, TB_BTN_X0 = 30, TB_BTN_W = 145, TB_BTNS = 4;
 
@@ -700,6 +711,97 @@ struct GameHost : Host {
     bool cg_fade_active = false;
     bool nvl_dim_latch = false;      // scrim held across the fade window
 
+    // ---- WM window fade ----
+    // The same ±0x10 ticker drives the window-manager transitions. Every
+    // WM window ctor ends with EnableWindow(hwnd,0) + `push 1; call
+    // 0x402560` -> 0x401f90 (state 6: palette channels start at target&15,
+    // each WM_TIMER tick +0x10 clamped at the target, 0x402170; the
+    // truecolor branch runs the same math per RGB byte), and every close
+    // point calls 0x402340 (state 7: 0x402380, -0x10 per channel toward
+    // zero): menu activation 0x405318, the 戻る buttons 0x40ad84/0x40b159/
+    // 0x410d30/0x412990, name-entry 決定 0x40d6c1. 15 ticks each way at
+    // the ~50ms Win9x WM_TIMER period (calibration above) -> ~750ms.
+    // State 9/10 ends the fade: input re-enabled / window destroyed, and
+    // the next window's ctor starts its own fade-in — the screen is fully
+    // black between the two. Popups (context menu, confirm dialogs) never
+    // fade, and the script window (type 9, ctor 0x40df10) is the one
+    // window that does NOT fade on creation — only the toolbar (WM 11)
+    // does; the game's opening fade is the script's own GI-1.
+    enum class WmFade { None, In, Out };
+    static const int WM_FADE_TICKS = 15;
+    WmFade wm_fade = WmFade::None;
+    Uint32 wm_fade_start = 0;
+
+    void apply_wm_fade() {
+        if (wm_fade == WmFade::None) return;
+        int tick = (int)(SDL_GetTicks() - wm_fade_start) / FADE_TICK_MS;
+        if (tick >= WM_FADE_TICKS) { wm_fade = WmFade::None; return; }
+        SDL_LockSurface(frame);
+        Uint32* px = (Uint32*)frame->pixels;
+        int n = frame->w * frame->h;
+        Uint32 lift = 16u * (Uint32)tick;
+        bool in = wm_fade == WmFade::In;
+        for (int i = 0; i < n; i++) {
+            Uint32 p = px[i];
+            Uint32 r = (p >> 16) & 0xFF, g = (p >> 8) & 0xFF, b = p & 0xFF;
+            if (in) {   // 0x402170: +0x10/tick clamped at the target
+                r = std::min(r, (r & 0xFu) + lift);
+                g = std::min(g, (g & 0xFu) + lift);
+                b = std::min(b, (b & 0xFu) + lift);
+            } else {    // 0x402380: -0x10/tick toward black
+                r = (lift >= r) ? 0 : r - lift;
+                g = (lift >= g) ? 0 : g - lift;
+                b = (lift >= b) ? 0 : b - lift;
+            }
+            px[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+        SDL_UnlockSurface(frame);
+    }
+
+    // Blocking fade over the current screen state; input is consumed for
+    // the duration (EnableWindow(hwnd,0) in the original). Headless runs
+    // skip it entirely — tests stay instant and deterministic. Debug aid:
+    // with FGOS_WMFADE_SHOTS a headless screenshot run fakes the tick
+    // sequence synchronously (t = 0/7/14) instead of skipping, so the
+    // fade frames can be captured and checked.
+    void wm_fade_run(WmFade dir) {
+        if (headless) {
+            if (getenv("FGOS_WMFADE_SHOTS") == nullptr) return;
+            const char* tag = dir == WmFade::In ? "wmfade_in" : "wmfade_out";
+            for (int t : {0, 7, 14}) {
+                wm_fade = dir;
+                wm_fade_start = SDL_GetTicks() - t * FADE_TICK_MS;
+                char name[32];
+                std::snprintf(name, sizeof name, "%s_t%d", tag, t);
+                screenshot(name);
+            }
+            wm_fade = WmFade::None;
+            return;
+        }
+        wm_fade = dir;
+        wm_fade_start = SDL_GetTicks();
+        bool mid_taken = false;
+        while (wm_fade != WmFade::None) {
+            SDL_Event e;
+            while (SDL_PollEvent(&e))
+                if (e.type == SDL_QUIT) {
+                    quit_requested = true;
+                    wm_fade = WmFade::None;
+                    break;
+                }
+            present();
+            if (!mid_taken) {
+                int t = (int)(SDL_GetTicks() - wm_fade_start) / FADE_TICK_MS;
+                if (t >= WM_FADE_TICKS / 2) {
+                    mid_taken = true;
+                    screenshot(dir == WmFade::In ? "wmfade_in_mid"
+                                                 : "wmfade_out_mid");
+                }
+            }
+            SDL_Delay(10);
+        }
+    }
+
     bool show_cg(int mode) override {
         if (mode != 1 || !bg || headless) return false;   // 0 = instant
         cg_fade_active = true;
@@ -725,6 +827,144 @@ struct GameHost : Host {
             px[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
         }
         SDL_UnlockSurface(frame);
+    }
+
+    // ---------------- Host: AVI movies (MVP / boot opening) --------------
+    // Reverse of Fgos.exe: the boot plays "opening.avi" (WinMain
+    // @0x40957d) in a class-"MOVIE" child window, 320x240 at (160,120) —
+    // the movie's native size, centered on the 640x480 main window; the
+    // script command "MVP <name>" (@0x410840) opens "<name>.avi" in a
+    // class-"MOVIE2" window, 640x480 at (0,0). Both WndProcs
+    // (0x409ab0/0x409b70) end on MM_MCINOTIFY (natural end) or
+    // WM_LBUTTONDOWN — a click skips; the movie's own ADPCM track is the
+    // sound (MCI plays it; the game's CD/WAV audio is untouched). We
+    // reproduce that with a blocking loop like wm_fade_run: 1:1 blit of
+    // the current frame (MCI stretches only if the rect and the native
+    // size disagree, which the shipped files never do), black surround,
+    // LMB skip (plus ESC as a port convenience), headless = no-op so
+    // tests stay deterministic. CC note: cc.exe's MVP carries a loop
+    // flag and pairs with MVS; we honor `loop` but keep playback
+    // blocking — revisit if Cross Channel's movies turn out concurrent.
+    void blit_movie_px(const std::vector<uint32_t>& px, int w, int h,
+                       bool fullscreen) {
+        SDL_FillRect(frame, nullptr,
+                     SDL_MapRGBA(frame->format, 0, 0, 0, 255));
+        // dst rect: native size centered (opening) / the full 640x480
+        // MOVIE2 rect (MVP) — identical for the shipped files
+        int dw = fullscreen ? W : w, dh = fullscreen ? H : h;
+        int x0 = (W - dw) / 2, y0 = (H - dh) / 2;
+        if (dw == w && dh == h) {
+            SDL_LockSurface(frame);
+            for (int y = 0; y < h; y++)
+                std::memcpy((Uint8*)frame->pixels + (size_t)(y0 + y) * frame->pitch +
+                                (size_t)x0 * 4,
+                            px.data() + (size_t)y * w, (size_t)w * 4);
+            SDL_UnlockSurface(frame);
+            return;
+        }
+        // nearest-neighbour stretch (only for hypothetical off-size files)
+        SDL_LockSurface(frame);
+        for (int y = 0; y < dh; y++) {
+            const uint32_t* srow = px.data() + (size_t)(y * h / dh) * w;
+            Uint32* drow = (Uint32*)((Uint8*)frame->pixels +
+                                     (size_t)(y0 + y) * frame->pitch) + x0;
+            for (int x = 0; x < dw; x++) drow[x] = srow[x * w / dw];
+        }
+        SDL_UnlockSurface(frame);
+    }
+
+    void present_movie_frame() {
+        // present() would recompose the game scene — the movie replaces
+        // it entirely, so upload `frame` as-is
+        if (window && renderer) {
+            if (!frame_tex)
+                frame_tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+                                             SDL_TEXTUREACCESS_STREAMING, W, H);
+            SDL_UpdateTexture(frame_tex, nullptr, frame->pixels, frame->pitch);
+            SDL_RenderClear(renderer);
+            SDL_RenderCopy(renderer, frame_tex, nullptr, nullptr);
+            SDL_RenderPresent(renderer);
+        }
+    }
+
+    bool play_movie(const std::string& path, bool fullscreen, bool loop) {
+        MoviePlayer mp;
+        if (!mp.open(path)) {
+            log("movie: cannot open " + path);
+            return false;
+        }
+        char hdr[96];
+        std::snprintf(hdr, sizeof hdr, "movie: %s %dx%d %.3ffps %d frames",
+                      path.c_str(), mp.width(), mp.height(), mp.fps(),
+                      mp.frame_count());
+        log(std::string(hdr) + (mp.pcm_rate ? " +adpcm" : " (silent)") +
+            (loop ? " (loop)" : ""));
+        if (headless) {
+            // FGOS_MOVIE_SHOTS: synchronous capture of the first / middle
+            // / last frame, like FGOS_WMFADE_SHOTS for the fades
+            if (getenv("FGOS_MOVIE_SHOTS") == nullptr) return true;
+            std::vector<uint32_t> px;
+            for (int n : {0, mp.frame_count() / 2, mp.frame_count() - 1}) {
+                mp.decode_frame(n, px);
+                blit_movie_px(px, mp.width(), mp.height(), fullscreen);
+                char tag[32];
+                std::snprintf(tag, sizeof tag, "movie_f%d", n);
+                screenshot_raw(tag);
+            }
+            return true;
+        }
+        if (mp.pcm_rate)
+            audio.play_pcm(Audio::Movie, std::move(mp.pcm), mp.pcm_rate,
+                           mp.pcm_ch, loop);
+        // master clock = the audio device (drift-free A/V over 4 min);
+        // fall back to the wall clock when there is no device or sound
+        bool audio_clock = audio.has_device() && mp.pcm_rate != 0;
+        Uint32 t0 = SDL_GetTicks();
+        std::vector<uint32_t> px;
+        int shown = -1;
+        for (;;) {
+            SDL_Event e;
+            while (SDL_PollEvent(&e)) {
+                if (e.type == SDL_QUIT) {
+                    quit_requested = true;
+                    audio.stop(Audio::Movie);
+                    return true;
+                }
+                // WM_LBUTTONDOWN skips (@0x409b23 / @0x409bed); ESC is a
+                // port convenience (the original has no key skip)
+                if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE)
+                    goto done;
+                if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1)
+                    goto done;
+            }
+            double sec;
+            if (audio_clock) {
+                uint64_t f = audio.position_frames(Audio::Movie);
+                sec = (double)f / mp.pcm_rate;
+                if (!audio.slot_playing(Audio::Movie)) {
+                    // channel drained — the ADPCM tail runs a touch longer
+                    // than the video in both shipped files; hold the last
+                    // frame for the remainder, wall-clock measured
+                    double wall = (SDL_GetTicks() - t0) / 1000.0;
+                    if (wall > sec) sec = wall;
+                }
+            } else {
+                sec = (SDL_GetTicks() - t0) / 1000.0;
+            }
+            if (!loop && sec >= mp.duration()) break;
+            int n = (int)(sec * mp.fps());
+            if (loop) n %= mp.frame_count();
+            if (n != shown) {
+                mp.decode_frame(n, px);
+                blit_movie_px(px, mp.width(), mp.height(), fullscreen);
+                shown = n;
+            }
+            present_movie_frame();
+            SDL_Delay(5);
+        }
+    done:
+        audio.stop(Audio::Movie);
+        return true;
     }
 
     // ---------------- Host: audio ----------------
@@ -797,10 +1037,22 @@ struct GameHost : Host {
         }
         audio.play(Audio::Se, path, mode == 1);
     }
+    // MVP <name> [flag] — movie playback. FGOS: "MVP ending" opens
+    // ending.avi in the fullscreen MOVIE2 window (@0x410840, "%s.avi");
+    // CC adds a loop flag. MVS stops (only meaningful if a future CC
+    // player turns non-blocking — see play_movie).
     void movie_play(const std::string& name, int flag) override {
-        log("cc movie: " + name + (flag ? " (loop)" : ""));
+        if (name.empty()) return;
+        std::string base = name;
+        if (to_lower(base).find(".avi") == std::string::npos) base += ".avi";
+        std::string p = root_dir.find(base);
+        if (p.empty()) {
+            log("movie: missing " + base + " in " + game_dir);
+            return;
+        }
+        play_movie(p, true, flag != 0);
     }
-    void movie_stop() override { log("cc movie: stop"); }
+    void movie_stop() override { audio.stop(Audio::Movie); }
     void load_cg_file(int layer, const std::string& name) override {
         log("cc cg[" + std::to_string(layer) + "]: " + name);
     }
@@ -859,8 +1111,10 @@ struct GameHost : Host {
                     r = menu_choice;
                     menu_choice = 0;
                 } else {
+                    wm_fade_run(WmFade::In);   // ctor fade-in (0x404a03)
                     r = run_selector();
                 }
+                wm_fade_run(WmFade::Out);  // activation fade-out (0x405318)
                 bgm_stop();
                 sprite_menu = false;
                 sel.active = false;
@@ -889,6 +1143,11 @@ struct GameHost : Host {
                 sys_btn_on = false;
                 sys_slot = -1;
                 menu_mouse_down = false;
+                if (type == 12) {  // omake ctor 0x4116d8: [obj+0x56c] =
+                    cd_idx = 0;    // [obj+0x570] = 0, [obj+0x978] = 0
+                    cd_playing = false;
+                    cg_page = 0;
+                }
                 if (type == 14) refresh_slot_cache();
                 sel.active = true;
                 sel.title.clear();
@@ -901,7 +1160,10 @@ struct GameHost : Host {
                     sel.active = false;
                     return 1;
                 }
+                wm_fade_run(WmFade::In);   // ctor fade-in (0x40afd3 etc.)
                 int r = run_selector();
+                wm_fade_run(WmFade::Out);  // 戻る/close fade-out
+                if (type == 12) audio.stop_bgm();  // EXIT does CDS first
                 sys_screen = 0;
                 sel.active = false;
                 return r;
@@ -1008,7 +1270,11 @@ struct GameHost : Host {
         sel.opts.clear();
         if (!shot_dir.empty() && shots < 40) screenshot("nameentry");
         int r = 1;
-        if (!headless) r = run_selector();
+        if (!headless) {
+            wm_fade_run(WmFade::In);   // ctor fade-in (0x40c923)
+            r = run_selector();
+            wm_fade_run(WmFade::Out);  // 決定 fade-out (0x40d6c1)
+        }
         name_ui = false;
         sel.active = false;
         if (r == 1 && interp) {
@@ -1350,12 +1616,24 @@ struct GameHost : Host {
         }
         // wait indicator: sf-001 (CLICK) while the page still has room,
         // sf-002 (paper sheet) when the page is full — drawn as a 26x26
-        // cell right after the last line, blinking (the original toggles it
-        // every 10 WM_TIMER ticks, 0x40e97e/0x40e9a8). Hidden together with
-        // the text window by the toolbar x button (flag 0xd24).
+        // cell right after the last line. Blink: the UI ticker is
+        // SetTimer(hwnd, 0, 30ms, NULL) (0x40234d, id [obj+0xd4]); the
+        // WM_TIMER wait states count [obj+0xd5c] from 0 — reset at state
+        // entry (0x40fa8a) and at each toggle — and flip the sprite at
+        // >=10 ticks (CLICK, states 2/3 -> 0x40e97e -> 0x40fac0) or >10
+        // ticks (paper, states 4/5 -> 0x40e9a8 -> 0x40fc20): 300/330 ms
+        // phases, anchored to the wait start. Hidden together with the
+        // text window by the toolbar x button (flag 0xd24).
+        if (!waiting_click) blink_armed = false;
         if (waiting_click && !text_hidden && last_pen_x >= 0 &&
             (spr_click[0] || spr_click[1])) {
-            bool blink_on = headless || (SDL_GetTicks() / 500) % 2 == 0;
+            if (!blink_armed || blink_page_end != wait_page_end) {
+                blink_armed = true;
+                blink_page_end = wait_page_end;
+                blink_t0 = SDL_GetTicks();
+            }
+            int blink_ms = wait_page_end ? 330 : 300;
+            bool blink_on = headless || (SDL_GetTicks() - blink_t0) / blink_ms % 2 == 0;
             if (blink_on) {
                 // TL wait -> sf-001 (CLICK); TP wait / page overflow ->
                 // sf-002 (paper) — the original's script-window states 2/3
@@ -1437,6 +1715,19 @@ struct GameHost : Host {
                 SDL_Rect src{0, sys_btn_on ? 24 : 0, SB_W, SB_H};
                 SDL_Rect dst{SB_X, SB_Y, SB_W, SB_H};
                 SDL_BlitSurface(spr_sys_btn[i], &src, frame, &dst);
+            }
+            if (sys_screen == 12) {
+                // CD player: the current track's title — the original draws
+                // titles[[obj+0x56c]] via the window's text layer at (360,
+                // 426) (0x4122b0); on the PC reference the glyph band lands
+                // at y 436..452, x from ~357 (below the S.M SOUND OPERATING
+                // SYSTEM strip) — our draw_text anchors the BASELINE, so
+                // 451 puts the ink at 436..452 like the reference (the
+                // first attempt at y=426 rode ~20px too high)
+                uint32_t white =
+                    SDL_MapRGBA(frame->format, 255, 255, 255, 255);
+                draw_text(font_small, 360, 451,
+                          utf8_to_utf32(OM_TITLES[cd_idx]), white);
             }
             if (sys_screen == 13) {
                 // config screen live values — our own status line (the
@@ -1581,6 +1872,7 @@ struct GameHost : Host {
 
     void present() {
         compose_frame();
+        apply_wm_fade();   // WM window fade: whole-frame post-process
         if (window && renderer) {
             if (!frame_tex)
                 frame_tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
@@ -1858,7 +2150,9 @@ struct GameHost : Host {
                             sys_screen = 15;
                             sel.active = true;
                             sel.title.clear();
+                            wm_fade_run(WmFade::In);   // WM 15 ctor fade-in
                             run_selector();
+                            wm_fade_run(WmFade::Out);
                             sys_screen = 0;
                             sel.active = false;
                         }
@@ -1988,10 +2282,91 @@ struct GameHost : Host {
     void screenshot(const std::string& tag) {
         if (shot_dir.empty()) return;
         compose_frame();  // make sure the frame reflects current state
+        apply_wm_fade();  // mid-fade shots capture the faded frame
         char path[512];
         std::snprintf(path, sizeof path, "%s/%03d_%s.bmp",
                       shot_dir.c_str(), shots++, tag.c_str());
         SDL_SaveBMP(frame, path);
+    }
+
+    // screenshot of the frame EXACTLY as it is (no scene recompose) — for
+    // movie playback, which bypasses the game scene entirely
+    void screenshot_raw(const std::string& tag) {
+        if (shot_dir.empty()) return;
+        char path[512];
+        std::snprintf(path, sizeof path, "%s/%03d_%s.bmp",
+                      shot_dir.c_str(), shots++, tag.c_str());
+        SDL_SaveBMP(frame, path);
+    }
+
+    // ---- omake (type 12) player + CG gallery (reversed from Fgos.exe) ----
+    // Hit rects, LTRB, from the window ctor 0x411aba..0x411bfd: five CD
+    // player buttons cascade at the bottom-left (0..4 = PREV/NEXT/STOP/
+    // EXIT/PLAY), four CG-page buttons frame the 16-cell mosaic (5..8).
+    static constexpr int OM_BTNS[9][4] = {
+        {12, 378, 48, 414},    {33, 417, 69, 453},    {71, 440, 107, 476},
+        {117, 442, 153, 478},  {89, 375, 148, 426},
+        {14, 32, 129, 87},     {14, 273, 129, 328},
+        {515, 32, 630, 87},    {515, 273, 630, 328},
+    };
+    // 16 track titles from .data 0x4212f4..0x4213f0: the ctor 0x4116de
+    // copies them in reverse into [obj+0x574+idx*0x40], so index 0
+    // ([obj+0x56c], physical track 2) = 綾－string－ ... index 15 = 断片
+    static constexpr const char* OM_TITLES[16] = {
+        "綾－string－",       "日常－a day－",    "楽観－walking－",
+        "月光－plain－",      "愛染－family－",   "淫猥－pimp－",
+        "獣欲－desires－",    "怖気－childish－", "惑乱－stray－",
+        "黙思－silent－",     "危機－escape－",   "追憶－memory－",
+        "不調－incomplete－", "憤怒－indignation－", "保留－hold－",
+        "断片－piece－",
+    };
+    int omake_btn_at(int x, int y) const {
+        for (int i = 0; i < 9; i++)
+            if (x >= OM_BTNS[i][0] && x < OM_BTNS[i][2] &&
+                y >= OM_BTNS[i][1] && y < OM_BTNS[i][3])
+                return i;
+        return -1;
+    }
+    // LBUTTONUP actions (0x4128d0, table 0x4129e4): PREV posts 0x41f
+    // (0x411f8d: CDS, idx--, replay if playing), NEXT posts 0x41e
+    // (0x411fc0: CDS, idx++), STOP 0x41294f, EXIT 0x41296d (CDS +
+    // fade-close), PLAY 0x4129ac (CDP idx+2 loop, [obj+0x570]=1) — all
+    // through the CDP/CDS script handlers 0x40a0d0/0x40a130 on the
+    // global interpreter object, NOT a separate MCI path.
+    int omake_btn_action(int b) {
+        switch (b) {
+        case 0:  // PREV
+            audio.stop_bgm();
+            if (cd_idx > 0) {
+                cd_idx--;
+                if (cd_playing) bgm_play(cd_idx + 2, true);
+            }
+            return 0;
+        case 1:  // NEXT
+            audio.stop_bgm();
+            if (cd_idx < 15) {
+                cd_idx++;
+                if (cd_playing) bgm_play(cd_idx + 2, true);
+            }
+            return 0;
+        case 2:  // STOP
+            cd_playing = false;
+            audio.stop_bgm();
+            return 0;
+        case 3:  // EXIT: CDS + fade-close
+            cd_playing = false;
+            audio.stop_bgm();
+            return 1;
+        case 4:  // PLAY: nothing when already playing ([obj+0x570])
+            if (!cd_playing) {
+                bgm_play(cd_idx + 2, true);
+                cd_playing = true;
+            }
+            return 0;
+        default:  // CG pages 1..4: [obj+0x978] = 16*page, no CDS
+            cg_page = b - 4;
+            return 0;
+        }
     }
 
     // ---------------- selector event loop (blocks until chosen) ------------
@@ -2014,6 +2389,11 @@ struct GameHost : Host {
             sys_slot = (sys_screen == 14)
                            ? load_slot_at(e.button.x, e.button.y)
                            : -1;
+            // type-12: remember the player/page button under the press
+            // (activation on release, like the original 0x4128d0)
+            sys_pbtn = (sys_screen == 12)
+                           ? omake_btn_at(e.button.x, e.button.y)
+                           : -1;
         }
         if (e.type == SDL_MOUSEBUTTONUP && e.button.button == 1) {
             bool was_on = sys_btn_on;
@@ -2030,6 +2410,13 @@ struct GameHost : Host {
                 confirm_slot = sys_slot + 1;
                 confirm_on_yes = false;
                 overlay = Ov::Confirm;
+            }
+            // type-12 player: activate when released over the held
+            // button (press-drag-release, original 0x4128d0)
+            if (sys_screen == 12 && sys_pbtn >= 0) {
+                int b = omake_btn_at(e.button.x, e.button.y);
+                if (b == sys_pbtn) return omake_btn_action(b);
+                sys_pbtn = -1;
             }
             sys_slot = -1;
         }
@@ -2523,10 +2910,23 @@ int main(int argc, char** argv) {
     host.sound_dir.scan(game_dir + "/Sound");
     host.cdda_dir.scan(game_dir + "/CDDA");
     host.se_dir.scan(game_dir + "/se");   // CC: unpacked se.pd (121 ogg)
+    host.root_dir.scan(game_dir);         // opening.avi / MVP "<name>.avi"
     std::printf("fgos: event.fgf: %zu entries, sound: %zu files, cdda: %zu tracks, cc-se: %zu\n",
                 host.event_fgf.entries().size(), host.sound_dir.entries().size(),
                 host.cdda_dir.entries().size(), host.se_dir.entries().size());
     host.audio.init();
+
+    // Boot opening — the FGOS WinMain plays "opening.avi" right after
+    // creating the main window, before anything else (@0x40957d: class
+    // "MOVIE" child 320x240 at (160,120), blocking pump; LMB skips). CC
+    // boots differently (cc.exe) and its movies come via MVP, so this
+    // is FGOS-only. FGOS_NO_MOVIE=1 skips it (port convenience — the
+    // original has no opt-out).
+    if (!cc_mode && getenv("FGOS_NO_MOVIE") == nullptr) {
+        std::string opening = host.root_dir.find("opening.avi");
+        if (!opening.empty()) host.play_movie(opening, false, false);
+        if (host.quit_requested) return 0;
+    }
 
     Interpreter interp(host);
     host.interp = &interp;   // name entry (WM 6) commits &姓&/&名& directly
@@ -2784,6 +3184,100 @@ int main(int argc, char** argv) {
                   host.overlay == GameHost::Ov::None && host.sys_screen == 0);
         }
 
+        // ---- T10: WM window fade math ----
+        {
+            // known fill, then the ±0x10 tick math directly: fade-in
+            // shows min(v, (v&0xf) + 16*t), fade-out max(v - 16*t, 0)
+            host.wm_fade = GameHost::WmFade::None;
+            host.compose_frame();
+            SDL_FillRect(host.frame, nullptr,
+                         SDL_MapRGBA(host.frame->format, 200, 100, 50, 255));
+            auto px = [&]() {
+                return ((Uint32*)host.frame->pixels)
+                    [100 * host.frame->w + 320];
+            };
+            Uint32 full = px();
+            check("T10 fill setup", ((full >> 16) & 0xFF) == 200 &&
+                                       ((full >> 8) & 0xFF) == 100 &&
+                                       (full & 0xFF) == 50);
+            // fade-in, tick 0 -> channels (8, 4, 2) = target&15
+            host.wm_fade = GameHost::WmFade::In;
+            host.wm_fade_start = SDL_GetTicks();
+            host.apply_wm_fade();
+            Uint32 p = px();
+            check("T10 fade-in tick 0 = target&15",
+                  host.wm_fade == GameHost::WmFade::In &&
+                      ((p >> 16) & 0xFF) == 8 && ((p >> 8) & 0xFF) == 4 &&
+                      (p & 0xFF) == 2);
+            // tick 5 -> (88, 84, 50): 200->min(200,88), 100->min(100,84),
+            // 50 -> min(50,82) clamps at the target
+            SDL_FillRect(host.frame, nullptr, full);
+            host.wm_fade_start =
+                SDL_GetTicks() - 5 * GameHost::FADE_TICK_MS - 25;
+            host.apply_wm_fade();
+            p = px();
+            check("T10 fade-in tick 5 lift",
+                  ((p >> 16) & 0xFF) == 88 && ((p >> 8) & 0xFF) == 84 &&
+                      (p & 0xFF) == 50);
+            // past tick 15 the fade clears itself and the frame is intact
+            SDL_FillRect(host.frame, nullptr, full);
+            host.wm_fade_start =
+                SDL_GetTicks() - 16 * GameHost::FADE_TICK_MS;
+            host.apply_wm_fade();
+            p = px();
+            check("T10 fade ends after 15 ticks",
+                  host.wm_fade == GameHost::WmFade::None && p == full);
+            // fade-out, tick 5 -> (120, 20, 0)
+            host.wm_fade = GameHost::WmFade::Out;
+            host.wm_fade_start =
+                SDL_GetTicks() - 5 * GameHost::FADE_TICK_MS - 25;
+            host.apply_wm_fade();
+            p = px();
+            check("T10 fade-out tick 5 crush",
+                  ((p >> 16) & 0xFF) == 120 && ((p >> 8) & 0xFF) == 20 &&
+                      (p & 0xFF) == 0);
+            host.wm_fade = GameHost::WmFade::None;
+            // headless wm_fade_run is a no-op — tests stay deterministic
+            host.wm_fade_run(GameHost::WmFade::In);
+            check("T10 headless fade run skipped",
+                  host.wm_fade == GameHost::WmFade::None);
+        }
+
+        // ---- T11: omake CD player (type 12) — the real button chain ----
+        // Selector loops are headless no-ops, so drive the screen state
+        // directly; the clicks go through the real press-drag-release
+        // path (handle_sys_event -> omake_btn_at/action). Rect centers
+        // from the window ctor 0x411aba.
+        {
+            host.sys_screen = 12;   // entry reset = ctor 0x4116d8
+            host.cd_idx = 0;
+            host.cd_playing = false;
+            check("T11 title row matches track",
+                  host.omake_btn_at(100, 390) == 4 &&
+                      std::strcmp(GameHost::OM_TITLES[host.cd_idx],
+                                  "綾－string－") == 0);
+            click(100, 390);   // PLAY (89..148, 375..426)
+            check("T11 PLAY -> track 2, playing",
+                  host.cd_playing && host.cur_cd_track == 2);
+            click(45, 430);    // NEXT (33..69, 417..453)
+            check("T11 NEXT -> track 3", host.cur_cd_track == 3);
+            click(25, 396);    // PREV (12..48, 378..414)
+            check("T11 PREV -> track 2, still playing",
+                  host.cur_cd_track == 2 && host.cd_playing);
+            click(89, 458);    // STOP (71..107, 440..476)
+            check("T11 STOP", !host.cd_playing);
+            click(135, 460);   // EXIT (117..153, 442..478)
+            check("T11 EXIT keeps music stopped",
+                  !host.cd_playing && host.cur_cd_track == 2);
+            // stray release outside the held button must not fire
+            send(SDL_MOUSEBUTTONDOWN, 100, 390);
+            send(SDL_MOUSEBUTTONUP, 300, 300);
+            check("T11 drag-off does not activate",
+                  !host.cd_playing && host.cur_cd_track == 2);
+            host.sys_screen = 0;
+            host.sys_pbtn = -1;
+        }
+
         std::printf("FLOWTEST %s: %d/%d cases\n",
                     fails ? "FAIL" : "PASS", cases - fails, cases);
         return fails ? 1 : 0;
@@ -2912,6 +3406,13 @@ int main(int argc, char** argv) {
     for (;;) {
         if (r == StepResult::Ended) break;
         if (host.to_title) break;   // tf-001 YES: back to the title screen
+        // a QUIT swallowed inside movie playback (play_movie consumes the
+        // event loop while blocking) — honor it here instead of waiting
+        // for the next input event
+        if (host.quit_requested) {
+            host.persist_system_sav();
+            return 0;
+        }
         if (r == StepResult::Continue) {
             host.waiting_click = false;
             r = interp.step();
