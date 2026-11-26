@@ -64,10 +64,20 @@ std::u32string cp1251_to_utf32(const char* p, size_t n) {
 
 std::u32string decode_text(const std::string& s, Enc e) {
     if (e == Enc::CP1251) return cp1251_to_utf32(s);
+    if (e == Enc::UTF8) return utf8_to_utf32(s);
     return cp932_to_utf32(s);
 }
 
+// UTF-8 BOM (EF BB BF) on the de-obfuscated buffer marks a script
+// produced by psf_translate.py rebuild --enc utf8: the whole file is
+// UTF-8 regardless of what the CP932/CP1251 heuristics would say.
+static bool has_utf8_bom(const std::string& raw) {
+    return raw.size() >= 3 && (uint8_t)raw[0] == 0xEF &&
+           (uint8_t)raw[1] == 0xBB && (uint8_t)raw[2] == 0xBF;
+}
+
 Enc detect_encoding(const std::string& raw) {
+    if (has_utf8_bom(raw)) return Enc::UTF8;
     int kana_leads = 0, cyr = 0;
     for (size_t i = 0; i < raw.size(); i++) {
         uint8_t b = (uint8_t)raw[i];
@@ -83,6 +93,44 @@ Enc detect_encoding(const std::string& raw) {
     if (kana_leads >= 3) return Enc::CP932;
     if (cyr > 0) return Enc::CP1251;
     return Enc::CP932;
+}
+
+std::u32string utf8_to_utf32(const char* p, size_t n) {
+    std::u32string out;
+    out.reserve(n);
+    size_t i = 0;
+    while (i < n) {
+        uint8_t b = (uint8_t)p[i];
+        if (b < 0x80) {
+            out.push_back((char32_t)b);
+            i += 1;
+        } else if ((b & 0xE0) == 0xC0 && i + 1 < n &&
+                   ((uint8_t)p[i + 1] & 0xC0) == 0x80) {
+            out.push_back(((char32_t)(b & 0x1F) << 6) |
+                          (char32_t)((uint8_t)p[i + 1] & 0x3F));
+            i += 2;
+        } else if ((b & 0xF0) == 0xE0 && i + 2 < n &&
+                   ((uint8_t)p[i + 1] & 0xC0) == 0x80 &&
+                   ((uint8_t)p[i + 2] & 0xC0) == 0x80) {
+            out.push_back(((char32_t)(b & 0x0F) << 12) |
+                          ((char32_t)((uint8_t)p[i + 1] & 0x3F) << 6) |
+                          (char32_t)((uint8_t)p[i + 2] & 0x3F));
+            i += 3;
+        } else if ((b & 0xF8) == 0xF0 && i + 3 < n &&
+                   ((uint8_t)p[i + 1] & 0xC0) == 0x80 &&
+                   ((uint8_t)p[i + 2] & 0xC0) == 0x80 &&
+                   ((uint8_t)p[i + 3] & 0xC0) == 0x80) {
+            out.push_back(((char32_t)(b & 0x07) << 18) |
+                          ((char32_t)((uint8_t)p[i + 1] & 0x3F) << 12) |
+                          ((char32_t)((uint8_t)p[i + 2] & 0x3F) << 6) |
+                          (char32_t)((uint8_t)p[i + 3] & 0x3F));
+            i += 4;
+        } else {
+            out.push_back(0xFFFD);    // invalid byte / truncated sequence
+            i += 1;
+        }
+    }
+    return out;
 }
 
 std::string utf32_to_utf8(const std::u32string& s) {

@@ -242,7 +242,7 @@ std::vector<std::u32string> Interpreter::parse_cs(const std::string& line, std::
     // on screen (measured on the PC reference: option ink spans exactly
     // 22 cells = 528px). The strings are copied verbatim into the text
     // window buffer (0x40fd20 -> lines 0/1/2 at +0x510/+0x54c/+0x588).
-    std::u32string all = cp932_to_utf32(line);
+    std::u32string all = decode_text(line, cur_.enc);
     std::vector<std::u32string> opts;
     size_t pos = 0;
     while (true) {
@@ -593,10 +593,15 @@ StepResult Interpreter::step() {
     }
 
     // ---- FGOS dialect (Sadistic Medicine) — unchanged ----------------------
-    // narrative text: CP932 lead byte / halfwidth kana / '&' (name marker)
+    // narrative text: CP932 lead byte / halfwidth kana / '&' (name marker).
+    // In a UTF-8 script (psf_translate.py rebuild --enc utf8) the same
+    // byte test works for CJK (E2/E3 lead) and Cyrillic (D0/D1 lead);
+    // pure-Latin lines would fall through to the command matcher, so a
+    // Latin translation must keep the fullwidth indent (the extractor
+    // copies it from the original; psf_translate.py warns if it is lost)
     unsigned char b0 = (unsigned char)line[0];
     if (cp932_is_lead(b0) || (b0 >= 0xA1 && b0 <= 0xDF) || b0 == '&') {
-        pending_.push_back(cp932_to_utf32(line));
+        pending_.push_back(decode_text(line, cur_.enc));
         return StepResult::Continue;
     }
 
@@ -616,7 +621,7 @@ StepResult Interpreter::step() {
         if (idx >= (int)parts.size()) return def;
         // tolerate fullwidth digits (a shipped script has "GI １")
         long v = 0; bool any = false;
-        for (char32_t c : cp932_to_utf32(parts[idx])) {
+        for (char32_t c : decode_text(parts[idx], cur_.enc)) {
             if (c >= U'０' && c <= U'９') { v = v * 10 + (c - U'０'); any = true; }
             else if (c >= '0' && c <= '9') { v = v * 10 + (c - '0'); any = true; }
         }
@@ -693,7 +698,7 @@ StepResult Interpreter::step() {
     if (up == "WM") {
         // "WM <title> <type>": type 10 = main menu -> $I, 6 = name entry,
         // other selectors -> $A. Title may contain fullwidth spaces/tabs.
-        std::u32string title = cp932_to_utf32(rest);
+        std::u32string title = decode_text(rest, cur_.enc);
         int type = 0;
         size_t i = title.size();
         while (i > 0) {

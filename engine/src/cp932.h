@@ -13,6 +13,9 @@ enum class Enc {
     Auto,    // per-file detection
     CP932,   // original Japanese (SM .psf, CC script.pd)
     CP1251,  // russian CC patch (russcr .dsf/.def)
+    UTF8,    // psf_translate.py rebuild --enc utf8: UTF-8 with BOM,
+             // mixed Japanese + any language in one file (BOM stripped
+             // on load; the BOM is what marks the file as UTF-8)
 };
 
 std::u32string cp932_to_utf32(const char* p, size_t n);
@@ -22,6 +25,12 @@ inline std::u32string cp932_to_utf32(const std::string& s) {
 std::u32string cp1251_to_utf32(const char* p, size_t n);
 inline std::u32string cp1251_to_utf32(const std::string& s) {
     return cp1251_to_utf32(s.data(), s.size());
+}
+// UTF-8 -> UTF-32 (tolerant: invalid sequences -> U+FFFD). BOM must be
+// stripped by the caller (PSF::load does).
+std::u32string utf8_to_utf32(const char* p, size_t n);
+inline std::u32string utf8_to_utf32(const std::string& s) {
+    return utf8_to_utf32(s.data(), s.size());
 }
 // dispatch by encoding (Auto resolves to CP932 — decide beforehand)
 std::u32string decode_text(const std::string& s, Enc e);

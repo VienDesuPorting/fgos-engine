@@ -32,21 +32,8 @@ using namespace fgos;
 
 static const int W = 640, H = 480;
 
-// utf8 -> utf32 (for SDL text input)
-static std::u32string utf8_to_utf32(const std::string& s) {
-    std::u32string out;
-    for (size_t i = 0; i < s.size();) {
-        unsigned char c = s[i];
-        char32_t cp = 0xFFFD; int len = 1;
-        if (c < 0x80) { cp = c; len = 1; }
-        else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) { cp = ((c & 0x1F) << 6) | (s[i+1] & 0x3F); len = 2; }
-        else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) { cp = ((c & 0x0F) << 12) | ((s[i+1] & 0x3F) << 6) | (s[i+2] & 0x3F); len = 3; }
-        else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) { cp = ((c & 0x07) << 18) | ((s[i+1] & 0x3F) << 12) | ((s[i+2] & 0x3F) << 6) | (s[i+3] & 0x3F); len = 4; }
-        out.push_back(cp);
-        i += len;
-    }
-    return out;
-}
+// utf8 -> utf32 — moved into the codec (cp932.h utf8_to_utf32, tolerant
+// decode with U+FFFD on invalid sequences); the local copy is gone
 
 // NVL ("novel") window layout — measured from PC-version reference shots
 // (VNDB, Sadistic Medicine PC): white 23px gothic text with a 1px dark
@@ -134,9 +121,19 @@ struct GameHost : Host {
     // (normal row y=0, pressed y=24 — paint 0x41114a, hit rects +0x590 /
     // +0x634 hold (240,382,400,406) on all three). Type 12 (S.M SOUND
     // OPERATING SYSTEM — omake gallery + CD player, sf-014/015/016/024)
-    // has no return button; bg only for now.
+    // has no return button.
     SDL_Surface* spr_sys_bg[4] = {};    // types 12..15 <- sf-013/017/020/029
     SDL_Surface* spr_sys_btn[4] = {};   // nullptr, sf-019, sf-028, sf-030
+    // omake player buttons (window slots 1..3 = sf-014/015/016; the WM_CREATE
+    // loader 0x401aa0 maps sheet N+1 -> slot N): sf-014 = the PREV/NEXT/STOP/
+    // EXIT cascade, 36x288 = 8 stacked 36x36 frames (normal i*72, pressed
+    // i*72+36 — opaque, the frame background matches the strip paper);
+    // sf-015 = the PLAY pair 59x102 = two 59x51 frames; sf-016 = the four
+    // CG-page buttons, 240x220 = 2 cols x 4 rows of 115x55 (white key;
+    // col 1 = current page, rows follow the TL/BL/TR/BR rect order)
+    SDL_Surface* spr_om_btns = nullptr;   // sf-014
+    SDL_Surface* spr_om_play = nullptr;   // sf-015
+    SDL_Surface* spr_om_cg = nullptr;     // sf-016
     int sys_screen = 0;                 // active screen type (0 = none)
     bool sys_btn_on = false;            // 戻る button pressed state
     int cd_idx = 0;                     // omake CD track index ([obj+0x56c],
@@ -1199,6 +1196,10 @@ struct GameHost : Host {
             for (char32_t c : opts[0]) fprintf(stderr, " %04X", (unsigned)c);
             fprintf(stderr, " (n=%zu)\n", opts[0].size());
         }
+        // headless: run_selector() returns immediately without rendering,
+        // so capture the choice window ourselves (one frame, before the
+        // pick) — regression shots for translated CS questions/options
+        if (headless && !shot_dir.empty() && shots < 40) screenshot("choice");
         if (!headless && !shot_dir.empty() && shots < 40) screenshot("choice");
         int r = run_selector();
         sel.active = false;
@@ -1416,6 +1417,13 @@ struct GameHost : Host {
         if (loaded)
             log("ui: system screens sf-013/017/020/029 loaded (" +
                 std::to_string(loaded) + "/4)");
+        // omake player buttons (type 12, window slots 1..3): the pressed
+        // frames live in the sheets themselves — see the field comments
+        spr_om_btns = load_bmp(system_fgf.find("sf-014.bmp"), false);
+        spr_om_play = load_bmp(system_fgf.find("sf-015.bmp"), false);
+        spr_om_cg = load_bmp(system_fgf.find("sf-016.bmp"), true);
+        if (spr_om_btns && spr_om_play && spr_om_cg)
+            log("ui: omake player buttons sf-014/015/016 loaded");
         // name-entry screen (type 6): sf-007 bg, sf-008/009 buttons,
         // sf-010 arrows, sf-011/012/027 reading grid
         spr_ne_bg = load_bmp(system_fgf.find("sf-007.bmp"), false);
@@ -1717,16 +1725,52 @@ struct GameHost : Host {
                 SDL_BlitSurface(spr_sys_btn[i], &src, frame, &dst);
             }
             if (sys_screen == 12) {
+                // CD player buttons (paint 0x412070): the hit rects double
+                // as draw rects (ctor stores the same LTRB at
+                // [obj+0xc10..0xc5c]). sf-014 frames — button i blits
+                // 36x36 from sheet y = i*72, +36 while [obj+0xce0+i] is
+                // set (the mouse-down flag set by 0x4125db, cleared at
+                // release 0x4128f5); sf-015 PLAY, pressed = the second
+                // 59x51 frame (sy=0x33); the four CG-page buttons from
+                // sf-016 blit 115x55 at column 115 for the current page
+                // (radio flags [obj+0xcf4..0xd00], page flips at
+                // mouse-down 0x412688), rows 0/55/110/165
+                if (spr_om_btns) {
+                    for (int i = 0; i < 4; i++) {
+                        SDL_Rect src{0, i * 72 + (sys_pbtn == i ? 36 : 0),
+                                     36, 36};
+                        SDL_Rect dst{OM_BTNS[i][0], OM_BTNS[i][1], 36, 36};
+                        SDL_BlitSurface(spr_om_btns, &src, frame, &dst);
+                    }
+                }
+                if (spr_om_play) {
+                    SDL_Rect src{0, sys_pbtn == 4 ? 51 : 0, 59, 51};
+                    SDL_Rect dst{OM_BTNS[4][0], OM_BTNS[4][1], 59, 51};
+                    SDL_BlitSurface(spr_om_play, &src, frame, &dst);
+                }
+                if (spr_om_cg) {
+                    for (int i = 0; i < 4; i++) {
+                        SDL_Rect src{cg_page == i ? 115 : 0, i * 55, 115, 55};
+                        SDL_Rect dst{OM_BTNS[5 + i][0], OM_BTNS[5 + i][1],
+                                     115, 55};
+                        SDL_BlitSurface(spr_om_cg, &src, frame, &dst);
+                    }
+                }
                 // CD player: the current track's title — the original draws
                 // titles[[obj+0x56c]] via the window's text layer at (360,
-                // 426) (0x4122b0); on the PC reference the glyph band lands
-                // at y 436..452, x from ~357 (below the S.M SOUND OPERATING
-                // SYSTEM strip) — our draw_text anchors the BASELINE, so
-                // 451 puts the ink at 436..452 like the reference (the
-                // first attempt at y=426 rode ~20px too high)
+                // 426) (0x4122b0), and y there is a BASELINE exactly like
+                // our draw_text: on the PC reference capture the game
+                // client area sits at image (4,29) — a 29px window title
+                // bar above, 4px side borders — and the white ink lands
+                // at y 411..427, x from ~357; pure white, no visible
+                // shadow (the layer's 0x808080/+2,+2 shadow never shows
+                // on the dark strip). An earlier pass aligned the capture
+                // including the title bar and moved us to 451; re-measured
+                // against the strip art and the button sprites (diff 0.0
+                // at the ctor rects) the baseline is back at 426
                 uint32_t white =
                     SDL_MapRGBA(frame->format, 255, 255, 255, 255);
-                draw_text(font_small, 360, 451,
+                draw_text(font_small, 360, 426,
                           utf8_to_utf32(OM_TITLES[cd_idx]), white);
             }
             if (sys_screen == 13) {
@@ -2363,8 +2407,9 @@ struct GameHost : Host {
                 cd_playing = true;
             }
             return 0;
-        default:  // CG pages 1..4: [obj+0x978] = 16*page, no CDS
-            cg_page = b - 4;
+        default:  // CG pages 1..4 (0-based): flipped at mouse-down already
+                  // (0x412688); the release re-set is idempotent
+            cg_page = b - 5;
             return 0;
         }
     }
@@ -2379,6 +2424,14 @@ struct GameHost : Host {
             bool inside = e.motion.x >= SB_X && e.motion.x < SB_X + SB_W &&
                           e.motion.y >= SB_Y && e.motion.y < SB_Y + SB_H;
             sys_btn_on = menu_mouse_down && inside;
+            // type-12 player: the pressed flag follows the cursor while
+            // the button is held (0x412860: flag = mouse-down && PtInRect
+            // per button, redraw each move) — dragging off the button
+            // releases it visually; only the five player buttons participate
+            if (sys_screen == 12 && sys_pbtn >= 0) {
+                int b = omake_btn_at(e.motion.x, e.motion.y);
+                sys_pbtn = (b >= 0 && b < 5) ? b : -1;
+            }
         }
         if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == 1) {
             menu_mouse_down = true;
@@ -2390,10 +2443,13 @@ struct GameHost : Host {
                            ? load_slot_at(e.button.x, e.button.y)
                            : -1;
             // type-12: remember the player/page button under the press
-            // (activation on release, like the original 0x4128d0)
+            // (activation on release, like the original 0x4128d0); the CG
+            // page flips immediately at mouse-down (0x412688: radio flags
+            // [obj+0xcf4..0xd00] + mosaic offset [obj+0x978] = page*16)
             sys_pbtn = (sys_screen == 12)
                            ? omake_btn_at(e.button.x, e.button.y)
                            : -1;
+            if (sys_pbtn >= 5) cg_page = sys_pbtn - 5;
         }
         if (e.type == SDL_MOUSEBUTTONUP && e.button.button == 1) {
             bool was_on = sys_btn_on;
@@ -2412,11 +2468,13 @@ struct GameHost : Host {
                 overlay = Ov::Confirm;
             }
             // type-12 player: activate when released over the held
-            // button (press-drag-release, original 0x4128d0)
+            // button (press-drag-release, original 0x4128d0; the flag is
+            // consumed either way so the pressed frame never sticks)
             if (sys_screen == 12 && sys_pbtn >= 0) {
-                int b = omake_btn_at(e.button.x, e.button.y);
-                if (b == sys_pbtn) return omake_btn_action(b);
+                int held = sys_pbtn;
                 sys_pbtn = -1;
+                if (omake_btn_at(e.button.x, e.button.y) == held)
+                    return omake_btn_action(held);
             }
             sys_slot = -1;
         }

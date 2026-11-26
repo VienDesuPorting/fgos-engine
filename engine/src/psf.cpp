@@ -34,7 +34,14 @@ bool PSF::load(const std::string& path, Enc enc) {
     // undo above it reads back as 0x0F)
     lines.clear();
     std::string cur;
-    for (size_t i = 0; i < raw.size(); i++) {
+    size_t start = 0;
+    // strip a UTF-8 BOM (psf_translate.py rebuild --enc utf8 marks the
+    // file with one; detect_encoding keys off it). The BOM is plain text
+    // after de-obfuscation, so it sits at offset 0 before any separator.
+    if (raw.size() >= 3 && (uint8_t)raw[0] == 0xEF &&
+        (uint8_t)raw[1] == 0xBB && (uint8_t)raw[2] == 0xBF)
+        start = 3;
+    for (size_t i = start; i < raw.size(); i++) {
         char c = raw[i];
         if (c == '\r') {
             lines.push_back(cur); cur.clear();
