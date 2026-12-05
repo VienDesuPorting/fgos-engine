@@ -9,7 +9,10 @@ static const size_t REC_SIZE = 120;
 static const size_t NAME_OFF = 4;     // after the type dword
 static const size_t NAME_MAX = 32;    // NUL-padded field
 static const size_t VAL_OFF = 36;
-static const size_t VAL_MAX = 84;     // incl. NUL
+// trailing UTF-8 extension (see sav.h): magic + DWORD count +
+// count * { char name[32] NUL-padded, DWORD len, len bytes }
+static const char EXT_MAGIC[8] = {'F','G','O','S','T','X','T','1'};
+static const size_t EXT_HEAD = 8 + 4;
 
 SavFile SavFile::create(const char* header, int slots) {
     SavFile f;
@@ -54,6 +57,28 @@ bool SavFile::load(const std::string& path) {
             v.type = 0;   // anything odd reads back as an unused slot
         }
     }
+    // trailing UTF-8 extension, if any (original saves have none; a torn
+    // tail keeps the records that parsed — fields are independent)
+    size_t extoff = off + (size_t)count * REC_SIZE;
+    if (d.size() >= extoff + EXT_HEAD &&
+        !std::memcmp(d.data() + extoff, EXT_MAGIC, 8)) {
+        uint32_t n;
+        std::memcpy(&n, d.data() + extoff + 8, 4);
+        size_t p = extoff + EXT_HEAD;
+        for (uint32_t i = 0; i < n; i++) {
+            if (p + 36 > d.size()) break;
+            const uint8_t* r = d.data() + p;
+            size_t nz = 0;
+            while (nz < NAME_MAX && r[nz] != 0) nz++;
+            uint32_t len;
+            std::memcpy(&len, r + NAME_MAX, 4);
+            p += NAME_MAX + 4;
+            if (p + len > d.size()) break;
+            ext_[std::string((const char*)r, nz)]
+                .assign((const char*)d.data() + p, len);
+            p += len;
+        }
+    }
     return true;
 }
 
@@ -74,10 +99,27 @@ bool SavFile::save(const std::string& path) const {
         if (v.type == 1) {
             std::memcpy(rec.data() + VAL_OFF, &v.int_val, 4);
         } else if (v.type == 2) {
-            size_t vs = v.str_val.size() < VAL_MAX - 1 ? v.str_val.size() : VAL_MAX - 1;
+            size_t vs = v.str_val.size() < SavFile::VAL_MAX - 1
+                             ? v.str_val.size() : SavFile::VAL_MAX - 1;
             std::memcpy(rec.data() + VAL_OFF, v.str_val.data(), vs);
         }
         std::fwrite(rec.data(), REC_SIZE, 1, f);
+    }
+    // trailing UTF-8 extension (lossy-string rescue, see sav.h)
+    if (!ext_.empty()) {
+        std::fwrite(EXT_MAGIC, 1, 8, f);
+        uint32_t n = (uint32_t)ext_.size();
+        std::fwrite(&n, 4, 1, f);
+        for (const auto& kv : ext_) {
+            std::vector<uint8_t> erec(NAME_MAX + 4, 0);
+            size_t nm = kv.first.size() < NAME_MAX - 1 ? kv.first.size()
+                                                       : NAME_MAX - 1;
+            std::memcpy(erec.data(), kv.first.data(), nm);
+            uint32_t len = (uint32_t)kv.second.size();
+            std::memcpy(erec.data() + NAME_MAX, &len, 4);
+            std::fwrite(erec.data(), erec.size(), 1, f);
+            if (len) std::fwrite(kv.second.data(), 1, len, f);
+        }
     }
     std::fclose(f);
     return true;
@@ -125,6 +167,17 @@ void SavFile::set_str(const std::string& name, const std::string& cp932_bytes) {
         v->str_val = cp932_bytes;
         v->int_val = 0;
     }
+}
+
+void SavFile::set_str_utf8(const std::string& name, const std::string& utf8_bytes) {
+    ext_[name] = utf8_bytes;
+}
+
+bool SavFile::get_str_utf8(const std::string& name, std::string& out) const {
+    auto it = ext_.find(name);
+    if (it == ext_.end()) return false;
+    out = it->second;
+    return true;
 }
 
 } // namespace fgos

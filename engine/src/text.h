@@ -14,7 +14,11 @@ public:
     //                  fields use the original's dense bitmap mincho.
     //   RENDER_CRISP — alpha x2 + snap only (no dilation): the candidate
     //                  table's gothic glyphs (uniform ~2px strokes).
-    enum Mode { RENDER_AA, RENDER_BOLD, RENDER_CRISP };
+    //   RENDER_AA_BOLD — 3x3 max-dilate like RENDER_BOLD but with the
+    //                  antialiasing kept (no alpha snap): faux-bold for
+    //                  the NVL font (--font-bold) — the snap stage would
+    //                  look rough at 24px outline sizes.
+    enum Mode { RENDER_AA, RENDER_BOLD, RENDER_CRISP, RENDER_AA_BOLD };
     // line_h: fixed line pitch in px (0 = auto, px*1.25). The PC original
     // uses a 30px pitch for its 22-23px NVL text — pass it explicitly.
     // snap_thr: snap threshold for BOLD/CRISP on the doubled alpha

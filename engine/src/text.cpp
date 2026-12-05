@@ -20,6 +20,15 @@ static bool is_kinsoku_close(char32_t c) {
     }
 }
 
+// CJK chars break anywhere (no spaces in Japanese), everything else —
+// Cyrillic/Latin translations — must wrap at word boundaries
+static bool is_cjk_char(char32_t c) {
+    return (c >= 0x3040 && c <= 0x30FF) ||    // kana + CJK punct (、。「)
+           (c >= 0x3400 && c <= 0x4DBF) ||    // ideographs ext A
+           (c >= 0x4E00 && c <= 0x9FFF) ||    // ideographs
+           (c >= 0xF900 && c <= 0xFAFF);      // compat ideographs
+}
+
 bool Font::load(const std::string& ttf_path, float px, int line_h,
                 Mode mode, int snap_thr) {
     std::vector<uint8_t> data = slurp_file(ttf_path);
@@ -66,9 +75,10 @@ const Font::Glyph* Font::glyph(char32_t cp) {
     if (gl.w > 0 && gl.h > 0) {
         std::vector<uint8_t> bmp((size_t)gl.w * gl.h);
         stbtt_MakeGlyphBitmap(fi, bmp.data(), gl.w, gl.h, gl.w, scale, scale, g);
-        if (mode_ == RENDER_BOLD) {
+        if (mode_ == RENDER_BOLD || mode_ == RENDER_AA_BOLD) {
             // 3x3 max-dilate: 1px-thin TTF strokes grow to ~3px, matching
-            // the original's dense bitmap UI font.
+            // the original's dense bitmap UI font (RENDER_AA_BOLD keeps
+            // the antialiased fringe — the NVL faux-bold, see text.h).
             int nw = gl.w + 2, nh = gl.h + 2;
             std::vector<uint8_t> dil((size_t)nw * nh, 0);
             for (int row = 0; row < nh; row++) {
@@ -147,10 +157,17 @@ std::vector<std::u32string> Font::wrap(const std::u32string& text, int max_width
     std::vector<std::u32string> out;
     std::u32string cur;
     int cur_w = 0;
+    size_t last_space = std::u32string::npos;  // word-wrap point in cur
+    auto width_of = [&](const std::u32string& s) {
+        int w = 0;
+        for (char32_t ch : s) w += const_cast<Font*>(this)->char_advance(ch);
+        return w;
+    };
     auto push_line = [&]() {
         out.push_back(cur);
         cur.clear();
         cur_w = 0;
+        last_space = std::u32string::npos;
     };
     for (size_t i = 0; i < text.size(); i++) {
         char32_t c = text[i];
@@ -163,10 +180,27 @@ std::vector<std::u32string> Font::wrap(const std::u32string& text, int max_width
                 push_line();
                 continue;
             }
-            push_line();
+            // word wrap: non-CJK text breaks at the last space instead of
+            // mid-word («...мог управлять собс / твенным телом» defect);
+            // a word longer than the line still force-breaks per char.
+            // last_space == 0 (the fullwidth indent) must not wrap — the
+            // finished line would be empty.
+            if (!is_cjk_char(c) && last_space != std::u32string::npos &&
+                last_space > 0) {
+                std::u32string rest = cur.substr(last_space + 1);
+                cur.resize(last_space);          // drop the space at the break
+                out.push_back(cur);
+                cur = rest;
+                cur_w = width_of(rest);
+                last_space = std::u32string::npos;
+                // c is appended below into the new line
+            } else {
+                push_line();
+            }
         }
         cur.push_back(c);
         cur_w += adv;
+        if (c == U' ' || c == U'\u3000') last_space = cur.size() - 1;
     }
     if (!cur.empty()) out.push_back(cur);
     if (out.empty()) out.push_back({});

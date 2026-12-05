@@ -45,6 +45,25 @@ static const int NVL_MARGIN_R = 17;
 static const int NVL_BASELINE0 = 31;   // baseline of line 0 (glyph top ≈ 11)
 static const int NVL_DIM_SUB = 64;     // NVL dim: v -> max(0, v-64), 0x4027f0(4)
 
+// Text fields of the saves: the standard records are CP932 capped at 83
+// bytes (SavFile::VAL_MAX), which translated pages do not survive — CP932
+// has no codepoints for —/…/«», lines over 83 bytes truncate mid-word (a
+// real save showed «...не стоит. Пер» and the next line picked up the tail
+// mid-word). Write BOTH: the compatible CP932 record (what the original
+// exe reads) and the exact UTF-8 in the trailing extension block (sav.h).
+static void sav_set_text(SavFile& g, const char* name, const std::u32string& t) {
+    std::string cp = utf32_to_cp932(t);
+    bool lossless = cp.size() < SavFile::VAL_MAX && cp932_to_utf32(cp) == t;
+    g.set_str(name, cp);
+    if (!lossless) g.set_str_utf8(name, utf32_to_utf8(t));
+}
+// extension first (exact bytes), else the CP932 record as before
+static std::u32string sav_get_text(const SavFile& g, const char* name) {
+    std::string u8;
+    if (g.get_str_utf8(name, u8)) return utf8_to_utf32(u8);
+    return cp932_to_utf32(g.get_str(name));
+}
+
 struct GameHost : Host {
     // --- environment ---
     std::string game_dir;
@@ -435,8 +454,8 @@ struct GameHost : Host {
             // concatenated without a space, then the date with tm_year
             // RAW like the original — 98 on a 1998 machine, 126 today
             // (confirmed on the PC capture)
-            std::u32string name = cp932_to_utf32(g.get_str("G_NAME1")) +
-                                  cp932_to_utf32(g.get_str("G_NAME2"));
+            std::u32string name = sav_get_text(g, "G_NAME1") +
+                                  sav_get_text(g, "G_NAME2");
             int32_t t = g.get_int("G_TIME", 0);
             char dbuf[40];
             time_t tt = (time_t)t;
@@ -474,14 +493,13 @@ struct GameHost : Host {
         g.set_int("G_GRPLASTLOAD", 1);
         g.set_int("G_CDTRACK", cur_cd_track);
         g.set_int("G_TIME", (int32_t)time(nullptr));
-        g.set_str("G_NAME1", utf32_to_cp932(interp ? interp->surname : U"？？？"));
-        g.set_str("G_NAME2", utf32_to_cp932(interp ? interp->given_name : U"？？？"));
+        sav_set_text(g, "G_NAME1", interp ? interp->surname : U"？？？");
+        sav_set_text(g, "G_NAME2", interp ? interp->given_name : U"？？？");
         for (int i = 0; i < NVL_MAX_LINES; i++) {
             char name[16];
             std::snprintf(name, sizeof name, "G_TEXT%d", i);
-            g.set_str(name, i < (int)nvl.size()
-                               ? utf32_to_cp932(nvl[i].text)
-                               : "");
+            sav_set_text(g, name,
+                         i < (int)nvl.size() ? nvl[i].text : std::u32string());
         }
         g.set_int("G_TEXTFIGUR", 0);
         g.set_int("G_TEXTLINE", (int32_t)nvl.size());
@@ -522,21 +540,21 @@ struct GameHost : Host {
             log("load: bad G_SCRIPT/G_STEP in " + std::string(path));
             return false;
         }
-        // NVL page (G_TEXT0..12 + G_TEXTLINE)
+        // NVL page (G_TEXT0..12 + G_TEXTLINE) — extension block preferred
         nvl.clear();
         for (int i = 0; i < NVL_MAX_LINES; i++) {
             char name[16];
             std::snprintf(name, sizeof name, "G_TEXT%d", i);
-            std::string raw = g.get_str(name);
-            if (raw.empty()) continue;
+            std::u32string t = sav_get_text(g, name);
+            if (t.empty()) continue;
             NvlLine l;
-            l.text = cp932_to_utf32(raw);
+            l.text = t;
             nvl.push_back(l);
         }
         text_hidden = false;
         // names (the original mirrors them back into script vars C/D)
-        interp->surname = cp932_to_utf32(g.get_str("G_NAME1"));
-        interp->given_name = cp932_to_utf32(g.get_str("G_NAME2"));
+        interp->surname = sav_get_text(g, "G_NAME1");
+        interp->given_name = sav_get_text(g, "G_NAME2");
         interp->var_set("c", utf32_to_utf8(interp->surname));
         interp->var_set("d", utf32_to_utf8(interp->given_name));
         // CG: the loader hardcodes event.fgf + group index (0x408402)
@@ -576,7 +594,7 @@ struct GameHost : Host {
             for (char d : val)
                 if (d < '0' || d > '9') { num = false; break; }
             if (num) s.set_int(name, std::atoi(val.c_str()));
-            else s.set_str(name, utf32_to_cp932(utf8_to_utf32(val)));
+            else sav_set_text(s, name, utf8_to_utf32(val));
         }
         s.save(sav_path("SYSTEM.SAV"));
     }
@@ -591,12 +609,12 @@ struct GameHost : Host {
             if (v.type == 1)
                 interp->var_set(key, std::to_string(v.int_val));
             else
-                interp->var_set(key, utf32_to_utf8(cp932_to_utf32(v.str_val)));
+                interp->var_set(key, utf32_to_utf8(sav_get_text(s, v.name.c_str())));
             // 'C'/'D' carry the player name (see sav.h)
             if (v.name == "C" && v.type == 2)
-                interp->surname = cp932_to_utf32(v.str_val);
+                interp->surname = sav_get_text(s, v.name.c_str());
             if (v.name == "D" && v.type == 2)
-                interp->given_name = cp932_to_utf32(v.str_val);
+                interp->given_name = sav_get_text(s, v.name.c_str());
         }
         log("system: SYSTEM.SAV variables restored (" +
             std::to_string(s.slots().size()) + " slots)");
@@ -2785,10 +2803,21 @@ static bool find_font(const std::string& arg, std::string& out) {
     const std::string exed = exe_dir();
     const std::string candidates[] = {
         exed + "assets/ipam.ttf",                    // exe in engine/
-        exed + "../engine/assets/ipam.ttf",          // exe in build/ (cmake)
+        exed + "../engine/assets/ipam.ttf",         // exe in build/ (cmake)
         exed + "../assets/ipam.ttf",                 // exe in a sibling dir
         "assets/ipam.ttf",                           // CWD = engine/
         "engine/assets/ipam.ttf",                    // CWD = repo root
+        // Noto Sans JP static cuts (translated-build default): the JP
+        // mincho stays first for the untranslated game; Cyrillic needs
+        // a face that has it — ipam has none. Medium/SemiBold for a
+        // denser look than the VF's default instance (wght=100!). Pass
+        // --font / FGOS_FONT to pick explicitly.
+        exed + "assets/NotoSansJP-Medium.ttf",
+        exed + "../engine/assets/NotoSansJP-Medium.ttf",
+        "assets/NotoSansJP-Medium.ttf",
+        "engine/assets/NotoSansJP-Medium.ttf",
+        exed + "assets/NotoSansJP-SemiBold.ttf",
+        "../engine/assets/NotoSansJP-SemiBold.ttf",
         "/usr/share/fonts/opentype/ipafont-mincho/ipam.ttf",
         "/usr/share/fonts/truetype/fonts-japanese-mincho.ttf",
         "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",  // Debian fonts-noto-cjk
@@ -2838,13 +2867,17 @@ int main(int argc, char** argv) {
     std::string game_dir = "SadisticMedicine", font_arg, shot_dir, surname_arg, given_arg;
     std::string entry_arg = "start", dialect_arg = "auto", enc_arg = "auto";
     int headless_clicks = 0, scale = 1, delay_ms = 0, menu_choice = 0;
-    int load_slot = 0;
-    bool savetest = false, flowtest = false;
+    int load_slot = 0, font_px = 24, save_slot = 0;
+    bool savetest = false, flowtest = false, font_bold = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
         if (a == "--gamedir") game_dir = next();
         else if (a == "--font") font_arg = next();
+        else if (a == "--font-size")   // NVL font px, 16..27 (13 lines ×
+            font_px = std::max(16,     // 5/4 pitch must stay above the 456px
+                std::min(27, std::atoi(next().c_str())));   // toolbar)
+        else if (a == "--font-bold") font_bold = true;
         else if (a == "--headless") headless_clicks = std::atoi(next().c_str());
         else if (a == "--scale") scale = std::max(1, std::atoi(next().c_str()));
         else if (a == "--screenshot-dir") shot_dir = next();
@@ -2856,16 +2889,23 @@ int main(int argc, char** argv) {
         else if (a == "--dialect") dialect_arg = next();   // auto|fgos|cc
         else if (a == "--encoding") enc_arg = next();      // auto|cp932|cp1251
         else if (a == "--load-slot") load_slot = std::atoi(next().c_str());
+        else if (a == "--save-slot") save_slot = std::atoi(next().c_str());
         else if (a == "--savetest") savetest = true;
         else if (a == "--flowtest") flowtest = true;
         else if (a == "--help") {
             std::printf("fgos [--gamedir DIR] [--entry NAME] [--dialect auto|fgos|cc] "
-                        "[--encoding auto|cp932|cp1251] [--font TTF] [--headless N] "
+                        "[--encoding auto|cp932|cp1251] [--font TTF] [--font-size 16-27] "
+                        "[--font-bold] [--headless N] "
                         "[--scale N] [--screenshot-dir DIR] [--surname X] [--given Y] [--delay ms] "
                         "[--menu-choice 1-6] [--load-slot N] [--savetest] [--flowtest]\n"
+                        "  --font-size: NVL text px (default 24; pitch = px*5/4, the original's "
+                        "24px/30px)\n"
+                        "  --font-bold: faux-bold NVL glyphs (3px dilate, antialiasing kept)\n"
                         "  --menu-choice: headless only — first main-menu pick\n"
                         "  (2=load 3=omake 4=config 5=help) to smoke-test screens\n"
                         "  --load-slot N: load ./System/GAMEn.sav right after boot\n"
+                        "  --save-slot N: headless only — run to the first wait and\n"
+                        "  save slot N (deterministic file for format checks)\n"
                         "  --savetest: headless only — save/load roundtrip check\n");
             return 0;
         }
@@ -2900,16 +2940,31 @@ int main(int argc, char** argv) {
     // options span exactly 24 fullwidth cells — 24 cells × 24px = 576,
     // measured 575±3 on the capture; at 23px the column metrics drift a
     // full cell over the line) with the 30px line pitch the original's
-    // text window uses (choice lines measured at a 30px pitch).
-    if (!host.font.load(font_path, 24.0f, 30)) {
+    // text window uses (choice lines measured at a 30px pitch). The
+    // pitch follows --font-size at the same 5/4 ratio (24→30 like the
+    // original); the toolbar at y=456 caps the usable range at 27px.
+    // --font-bold = RENDER_AA_BOLD (faux-bold dilate, antialiased edges —
+    // RENDER_BOLD's bitmap snap would look rough at NVL sizes).
+    if (!host.font.load(font_path, (float)font_px, font_px * 5 / 4,
+                        font_bold ? Font::RENDER_AA_BOLD : Font::RENDER_AA)) {
         std::fprintf(stderr, "fgos: cannot load font %s\n", font_path.c_str());
         return 2;
     }
-    std::printf("fgos: font %s @ %.0fpx (line %d)\n",
-                font_path.c_str(), host.font.size(), host.font.line_height());
+    std::printf("fgos: font %s @ %.0fpx (line %d%s)\n",
+                font_path.c_str(), host.font.size(), host.font.line_height(),
+                font_bold ? ", bold" : "");
 
     // SDL init
     if (host.headless) SDL_SetHint(SDL_HINT_VIDEODRIVER, "dummy");
+    // Upscale smoothing: the default sampler is nearest-neighbour, so a
+    // fullscreen stretch of the 640x480 framebuffer shows hard pixel
+    // blocks on text. Linear is the readable default; FGOS_SCALE_QUALITY
+    // = 0|nearest|1|linear|2|best overrides (0 = the old crunchy look).
+    // Set before any renderer/texture exists — the hint binds at texture
+    // creation time.
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+    if (const char* q = std::getenv("FGOS_SCALE_QUALITY"))
+        SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, q);
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) != 0) {
         std::fprintf(stderr, "fgos: SDL_Init: %s\n", SDL_GetError());
         return 1;
@@ -3023,6 +3078,17 @@ int main(int argc, char** argv) {
     if (!host.headless) host.restore_system_sav();
     if (load_slot > 0) host.load_game(load_slot);
 
+    // ---- headless: deterministic save for external format checks (QA) ----
+    if (save_slot > 0 && host.headless) {
+        StepResult r = StepResult::Continue;
+        while (r == StepResult::Continue) r = interp.step();
+        host.save_game(save_slot);
+        std::printf("SAVESLOT %d: saved %s node %d, %zu page lines\n",
+                    save_slot, interp.current_file().c_str(),
+                    interp.node_index(), host.nvl.size());
+        return 0;
+    }
+
     // ---- headless: save/load roundtrip self-check ----
     if (savetest && host.headless) {
         // run to the first text wait, save slot 99 (test slot), wipe the
@@ -3041,8 +3107,27 @@ int main(int argc, char** argv) {
              (host.nvl.empty() || host.nvl[0].text == first_line) &&
              interp.current_file() == script && interp.node_index() == node;
         std::remove(host.sav_path("GAME99.sav").c_str());
-        std::printf("SAVTEST %s: %s node %d, %zu page lines\n",
-                    ok ? "PASS" : "FAIL", script.c_str(), node, lines);
+        // + a page the CP932 records cannot carry: Cyrillic punctuation
+        // (—/…/«» have no CP932 codepoints) and lines over 83 CP932 bytes
+        // truncate mid-word — the UTF-8 extension block must restore all
+        // of it verbatim (a real save showed «...не стоит. Пер» cut at
+        // exactly 83 bytes and «?» for «—»/«…»)
+        const std::u32string hard[] = {
+            utf8_to_utf32("—Эмаль… «ёЁ» — самая синяя в мире, не так ли?!"),
+            utf8_to_utf32("Сироки, я считаю, что торопиться не стоит: перед "
+                          "завершив базовые исследования, слишком опасно "
+                          "рисковать — мы не получим полезных данных."),
+        };
+        host.nvl.clear();
+        for (const auto& t : hard) host.nvl.push_back({t, false});
+        host.save_game(99);
+        host.nvl.clear();
+        ok = ok && host.load_game(99) && host.nvl.size() == 2 &&
+             host.nvl[0].text == hard[0] && host.nvl[1].text == hard[1];
+        std::remove(host.sav_path("GAME99.sav").c_str());
+        std::printf("SAVTEST %s: %s node %d, %zu page lines, %s\n",
+                    ok ? "PASS" : "FAIL", script.c_str(), node, lines,
+                    ok ? "lossy-page roundtrip ok" : "LOSSY PAGE LOST TEXT");
         return ok ? 0 : 1;
     }
 

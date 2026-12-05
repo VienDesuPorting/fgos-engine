@@ -40,6 +40,7 @@
 // G_FIG, G_LIN, TOOL, NOVEL.
 #pragma once
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -68,12 +69,32 @@ public:
     void set_int(const std::string& name, int32_t v);
     void set_str(const std::string& name, const std::string& cp932_bytes);
 
+    // ---- UTF-8 extension block ----
+    // The standard records carry strings as CP932 in an 84-byte field
+    // (VAL_MAX): translated text does not survive that — CP932 has no
+    // codepoints for —/…/«», lines over 83 bytes truncate mid-word, and
+    // Cyrillic only round-trips through this engine's private table.
+    // set_str_utf8 additionally stores the exact UTF-8 bytes in a
+    // trailing section appended AFTER the count*120 records ("FGOSTXT1"
+    // magic). The original engine reads exactly count*120 after the
+    // header, so it never sees the section; ours prefers it on load.
+    // Register only records whose CP932 copy is lossy — JP saves stay
+    // byte-identical to the original's own writes. set_str (the CP932
+    // record) stays the caller's job so both are always written.
+    void set_str_utf8(const std::string& name, const std::string& utf8_bytes);
+    // false: no extension entry for this name (use the CP932 record)
+    bool get_str_utf8(const std::string& name, std::string& out) const;
+
+    // string record value field: bytes incl. NUL (83 usable)
+    static constexpr size_t VAL_MAX = 84;
+
     const std::vector<SavVar>& slots() const { return vars_; }
     std::vector<SavVar>& slots() { return vars_; }
 
 private:
     std::string header_;
     std::vector<SavVar> vars_;
+    std::map<std::string, std::string> ext_;   // name -> exact UTF-8 bytes
 };
 
 } // namespace fgos
