@@ -85,14 +85,19 @@ cd engine && make
 ./engine/fgos --gamedir ... --headless 300 --screenshot-dir shots
 ```
 
-Опции: `--font TTF` (по умолчанию — бандл `engine/assets/ipam.ttf`, IPA Mincho),
-`--scale N`, `--surname X --given Y` (имя протагониста), `--delay ms`
+Опции: `--font TTF|NAME` — путь к шрифту **или просто имя** одного из
+бандлов в `engine/assets` (регистр и расширение не важны:
+`--font NotoSansJP-SemiBold` = `--font notosansjp-medium.ttf`);
+`--font-list` — показать доступные шрифты (путь + размер) и выйти;
+`--font-size 16-27`, `--font-bold` (вес NVL-текста), `--scale N`,
+`--surname X --given Y` (имя протагониста), `--delay ms`
 (автопауза), `--load-slot N` (стартовать сразу из сейва), `--savetest`
 (roundtrip сохранить→загрузить), `--flowtest` (полный прогон контекстного
 меню инжектом событий). Диалект и кодировка выбираются автоматически по
 содержимому gamedir (явно: `--dialect auto|fgos|cc`,
 `--encoding auto|cp932|cp1251`). Служебные снимки UI оверлеев —
-`FGOS_OVERLAY_SHOTS=1`.
+`FGOS_OVERLAY_SHOTS=1`. Переменная окружения `FGOS_FONT` принимает те же
+значения (путь или имя бандла), что и `--font`.
 
 ## Данные Cross†Channel
 

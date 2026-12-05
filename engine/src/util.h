@@ -46,8 +46,9 @@ class DirIndex {
 public:
     void scan(const std::string& dir) {
         dir_ = dir;
+        while (dir_.size() > 1 && dir_.back() == '/') dir_.pop_back();
         entries_.clear();
-        std::string cmd = "ls -1 \"" + dir + "\" 2>/dev/null";
+        std::string cmd = "ls -1 \"" + dir_ + "\" 2>/dev/null";
         std::FILE* p = ::popen(cmd.c_str(), "r");
         if (!p) return;
         char line[1024];
@@ -56,7 +57,7 @@ public:
             while (!name.empty() && (name.back() == '\n' || name.back() == '\r'))
                 name.pop_back();
             if (name.empty() || name == "." || name == "..") continue;
-            entries_[to_lower(name)] = dir + "/" + name;
+            entries_[to_lower(name)] = dir_ + "/" + name;
         }
         ::pclose(p);
     }

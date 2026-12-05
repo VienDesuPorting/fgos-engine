@@ -3,14 +3,12 @@
 # game data — never commit
 # local extracted SDL dev package
 # runtime output
-# winmm_proxy build artifacts
 *.SAV
 *.avi
 *.bmp
 *.fgf
 *.png
 *.psf
-*.wav
 SadisticMedicine/
 __pycache__/
 build/
@@ -29,6 +27,10 @@ tools/winmm_proxy/winmm_proxy.lib
 
 # doc screenshots are repo content — negation must come AFTER *.png
 !docs/img/*.png
+
+# RU translation release: psf published per user request (private repo) —
+# negation must come AFTER *.psf
+!script_translated/*.psf
 
 # sandbox workspace dirs — never part of the repo
 /work

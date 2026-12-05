@@ -22,6 +22,7 @@
 #include <SDL.h>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <vector>
 #include <string>
@@ -2790,6 +2791,119 @@ static std::string exe_dir() {
     return s;
 }
 
+static bool find_font(const std::string& arg, std::string& out);
+
+// Canonical absolute path (realpath/_fullpath) for dir dedup; on failure
+// the raw string is returned as-is.
+static std::string real_path(const std::string& p) {
+    char buf[4096];
+#ifdef _WIN32
+    if (_fullpath(buf, p.c_str(), sizeof buf)) return buf;
+#else
+    if (::realpath(p.c_str(), buf)) return buf;
+#endif
+    return p;
+}
+
+// Existing asset dirs that carry bundled fonts (exe dir first — cmake puts
+// the binary in build/ while assets stay in engine/assets/ — then the CWD
+// variants), deduped by canonical path, only ones that exist. Order
+// matters: the first dir wins, mirroring the candidate order in
+// find_font below.
+static std::vector<std::string> asset_font_dirs() {
+    const std::string exed = exe_dir();
+    const std::string raw[] = {
+        exed + "assets/",
+        exed + "../engine/assets/",
+        exed + "../assets/",
+        "assets/",
+        "engine/assets/",
+    };
+    std::vector<std::string> out, canon;
+    for (const auto& d : raw) {
+        if (d.empty() || !file_exists(d)) continue;
+        std::string c = real_path(d);
+        bool dup = false;
+        for (const auto& o : canon)
+            if (o == c) { dup = true; break; }
+        if (dup) continue;
+        canon.push_back(c);
+        out.push_back(c);
+    }
+    return out;
+}
+
+static bool is_font_ext(const std::string& name) {
+    return ends_with_ci(name, ".ttf") || ends_with_ci(name, ".otf") ||
+           ends_with_ci(name, ".ttc");
+}
+
+static long file_size_bytes(const std::string& path) {
+    struct stat st;
+    if (::stat(path.c_str(), &st) != 0) return -1;
+    return (long)st.st_size;
+}
+
+// Resolve a bare font name — "NotoSansJP-SemiBold", "ipam",
+// "notosansjp-medium.ttf" — against the bundled asset dirs
+// (case-insensitive, extension optional). Anything that looks like a path
+// (contains '/' or '\') is rejected: paths are handled by find_font itself.
+static bool find_font_by_name(const std::string& arg, std::string& out) {
+    std::string key = to_lower(arg);
+    if (key.empty() || key.find('/') != std::string::npos ||
+        key.find('\\') != std::string::npos)
+        return false;
+    static const char* exts[] = {".ttf", ".otf", ".ttc"};
+    for (const auto& dir : asset_font_dirs()) {
+        DirIndex idx;
+        idx.scan(dir);
+        std::string hit = idx.find(key);
+        if (hit.empty() && key.rfind('.') == std::string::npos) {
+            for (const char* e : exts) {
+                hit = idx.find(key + e);
+                if (!hit.empty()) break;
+            }
+        }
+        if (!hit.empty()) { out = hit; return true; }
+    }
+    return false;
+}
+
+// --font-list: every font bundled in the asset dirs (first match wins —
+// a name shadowed in an earlier dir is hidden), plus FGOS_FONT if set.
+static void print_font_list() {
+    auto dirs = asset_font_dirs();
+    std::printf("fgos: font search dirs (first match wins):\n");
+    for (const auto& d : dirs) std::printf("  %s\n", d.c_str());
+    if (dirs.empty())
+        std::printf("  (no assets/ dir found next to the binary or in the CWD)\n");
+    std::printf("fgos: bundled fonts:\n");
+    bool any = false;
+    std::vector<std::string> seen;   // lowercased basenames, dedup across dirs
+    for (const auto& d : dirs) {
+        DirIndex idx;
+        idx.scan(d);
+        for (const auto& kv : idx.entries()) {
+            if (!is_font_ext(kv.first)) continue;
+            std::string base = kv.second.substr(kv.second.rfind('/') + 1);
+            std::string low = to_lower(base);
+            bool dup = false;
+            for (const auto& s : seen)
+                if (s == low) { dup = true; break; }
+            if (dup) continue;
+            seen.push_back(low);
+            long n = file_size_bytes(kv.second);
+            std::printf("  %-28s %8ld KB   %s\n", base.c_str(),
+                        n < 0 ? 0 : n / 1024, kv.second.c_str());
+            any = true;
+        }
+    }
+    if (!any) std::printf("  (none — pass --font PATH to use any system TTF/OTF/TTC)\n");
+    const char* env = std::getenv("FGOS_FONT");
+    if (env && *env) std::printf("fgos: FGOS_FONT=%s (overrides the default pick)\n", env);
+    std::printf("fgos: use --font NAME (e.g. --font NotoSansJP-SemiBold) or --font PATH\n");
+}
+
 static bool find_font(const std::string& arg, std::string& out) {
     // Original Fgos.exe draws text with "ＭＳ 明朝" (MS Mincho) via
     // CreateFontIndirectA + TextOutA (string table @0x1e960, CFontText class).
@@ -2831,9 +2945,22 @@ static bool find_font(const std::string& arg, std::string& out) {
         "C:/Windows/Fonts/msmincho.ttc",             // the real ＭＳ 明朝 on Windows
         "C:/Windows/Fonts/msgothic.ttc",
     };
-    if (!arg.empty() && file_exists(arg)) { out = arg; return true; }
+    // --font accepts a real path OR a bare name of a bundled asset font
+    // (find_font_by_name: "NotoSansJP-SemiBold" == "notosansjp-medium.ttf").
+    // FGOS_FONT env goes through the same resolution.
+    if (!arg.empty()) {
+        if (file_exists(arg)) { out = arg; return true; }
+        if (find_font_by_name(arg, out)) return true;
+        std::fprintf(stderr,
+                     "fgos: font '%s' not found (use --font-list to see the "
+                     "bundled fonts); trying the default search\n",
+                     arg.c_str());
+    }
     const char* env = std::getenv("FGOS_FONT");
-    if (env && file_exists(env)) { out = env; return true; }
+    if (env && *env) {
+        if (file_exists(env)) { out = env; return true; }
+        if (find_font_by_name(env, out)) return true;
+    }
     for (const auto& c : candidates)
         if (!c.empty() && file_exists(c)) { out = c; return true; }
     return false;
@@ -2878,6 +3005,10 @@ int main(int argc, char** argv) {
             font_px = std::max(16,     // 5/4 pitch must stay above the 456px
                 std::min(27, std::atoi(next().c_str())));   // toolbar)
         else if (a == "--font-bold") font_bold = true;
+        else if (a == "--font-list") {
+            print_font_list();
+            return 0;
+        }
         else if (a == "--headless") headless_clicks = std::atoi(next().c_str());
         else if (a == "--scale") scale = std::max(1, std::atoi(next().c_str()));
         else if (a == "--screenshot-dir") shot_dir = next();
@@ -2894,10 +3025,13 @@ int main(int argc, char** argv) {
         else if (a == "--flowtest") flowtest = true;
         else if (a == "--help") {
             std::printf("fgos [--gamedir DIR] [--entry NAME] [--dialect auto|fgos|cc] "
-                        "[--encoding auto|cp932|cp1251] [--font TTF] [--font-size 16-27] "
-                        "[--font-bold] [--headless N] "
+                        "[--encoding auto|cp932|cp1251] [--font TTF|NAME] [--font-size 16-27] "
+                        "[--font-bold] [--font-list] [--headless N] "
                         "[--scale N] [--screenshot-dir DIR] [--surname X] [--given Y] [--delay ms] "
                         "[--menu-choice 1-6] [--load-slot N] [--savetest] [--flowtest]\n"
+                        "  --font: TTF/OTF/TTC path, or a bare name of a font bundled in"
+                        " engine/assets (case-insensitive, extension optional)\n"
+                        "  --font-list: list the bundled fonts with their paths and exit\n"
                         "  --font-size: NVL text px (default 24; pitch = px*5/4, the original's "
                         "24px/30px)\n"
                         "  --font-bold: faux-bold NVL glyphs (3px dilate, antialiasing kept)\n"
