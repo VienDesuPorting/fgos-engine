@@ -20,6 +20,11 @@
 #include "name_dict.h"
 #include "sav.h"
 #include <SDL.h>
+#if defined(__has_include)
+#  if __has_include(<SDL_misc.h>)
+#    include <SDL_misc.h>   // SDL_OpenURL (SDL >= 2.0.14)
+#  endif
+#endif
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -446,10 +451,8 @@ struct GameHost : Host {
     void refresh_slot_cache() {
         for (int i = 0; i < SLOT_N; i++) {
             slot_cache[i] = SlotInfo{};
-            char path[64];
-            std::snprintf(path, sizeof path, "GAME%d.sav", i + 1);
             SavFile g;
-            if (!g.load(sav_path(path))) continue;
+            if (!g.load(sav_path(sav_slot_name(i + 1).c_str()))) continue;
             slot_cache[i].exists = true;
             // "%s %s%s %d/%02d/%02d %02d:%02d" (0x421090): surname+given
             // concatenated without a space, then the date with tm_year
@@ -474,6 +477,13 @@ struct GameHost : Host {
     std::string sav_dir() const { return game_dir + "/System"; }
     std::string sav_path(const char* name) const {
         return sav_dir() + "/" + name;
+    }
+    // slot number -> the fixed save file name (original naming, slots 1..10;
+    // slot 0 = the toolbar quickload) — one source for all call sites
+    static std::string sav_slot_name(int slot) {
+        char path[64];
+        std::snprintf(path, sizeof path, "GAME%d.sav", slot);
+        return path;
     }
     void ensure_sav_dir() const {
         // the original expects ./SYSTEM to exist next to the exe; we
@@ -510,10 +520,9 @@ struct GameHost : Host {
         g.set_int("G_LIN", 0);
         g.set_int("TOOL", show_toolbar ? 1 : 0);
         g.set_int("NOVEL", auto_mode ? 1 : 0);
-        char path[64];
-        std::snprintf(path, sizeof path, "GAME%d.sav", slot);
-        if (!g.save(sav_path(path))) {
-            log(std::string("save failed: ") + sav_path(path));
+        std::string path = sav_slot_name(slot);
+        if (!g.save(sav_path(path.c_str()))) {
+            log(std::string("save failed: ") + sav_path(path.c_str()));
             return;
         }
         log(std::string("saved: ") + path + " (" + interp->current_file() +
@@ -527,18 +536,17 @@ struct GameHost : Host {
 
     // restore a GAME save: interpreter position, NVL page, names, CG, BGM
     bool load_game(int slot) {
-        char path[64];
-        std::snprintf(path, sizeof path, "GAME%d.sav", slot);
         SavFile g;
-        if (!g.load(sav_path(path))) {
-            log(std::string("load: no save ") + sav_path(path));
+        std::string p = sav_slot_name(slot);
+        if (!g.load(sav_path(p.c_str()))) {
+            log(std::string("load: no save ") + sav_path(p.c_str()));
             return false;
         }
         std::string script = g.get_str("G_SCRIPT");
         int node = g.get_int("G_STEP", -1);
         if (script.empty() || node < 0 || !interp ||
             !interp->resume(script, node)) {
-            log("load: bad G_SCRIPT/G_STEP in " + std::string(path));
+            log("load: bad G_SCRIPT/G_STEP in " + p);
             return false;
         }
         // NVL page (G_TEXT0..12 + G_TEXTLINE) — extension block preferred
@@ -572,7 +580,7 @@ struct GameHost : Host {
         // window options
         show_toolbar = g.get_int("TOOL", 1) != 0 && interp->dialect() != Dialect::CC;
         auto_mode = g.get_int("NOVEL", 0) != 0;
-        log("loaded: " + std::string(path) + " -> " + script + " node " +
+        log("loaded: " + p + " -> " + script + " node " +
             std::to_string(node) + " (" + std::to_string(nvl.size()) +
             " page lines, CG " + std::to_string(cur_cg_number) + ")");
         return true;
@@ -1211,7 +1219,11 @@ struct GameHost : Host {
         sel.opts = opts;
         sel.sel = -1;   // original: gfx+0xd28 = -1 — no highlight until input
         if (getenv("FGOS_DEBUG_UI") && !opts.empty()) {
-            fprintf(stderr, "[dbg] CS q='%ls' opt0 cells:", sel.title.c_str());
+            // char32_t is not wchar_t: %ls expects the latter (and on
+            // Windows they differ in size) — print codepoints instead
+            fprintf(stderr, "[dbg] CS q=");
+            for (char32_t c : sel.title) fprintf(stderr, "%04X", (unsigned)c);
+            fprintf(stderr, " opt0 cells:");
             for (char32_t c : opts[0]) fprintf(stderr, " %04X", (unsigned)c);
             fprintf(stderr, " (n=%zu)\n", opts[0].size());
         }
@@ -2194,16 +2206,25 @@ struct GameHost : Host {
                         // original — an external Windows help file. Try the
                         // system viewer on the game's own SM.HLP; without
                         // it fall back to the in-engine help screen
-                        // (sf-029, the title menu's 補足説明)
+                        // (sf-029, the title menu's 補足説明).
+                        // SDL_OpenURL (SDL >= 2.0.14): the OS handles
+                        // launching — xdg-open/ gio via SDL on Linux,
+                        // ShellExecute on Windows — with the quoting done
+                        // for us (the old system("xdg-open 'path'") broke
+                        // on "'" in game_dir and forked a shell).
                         bool opened = false;
                         for (const char* rel :
                              {"/SM.HLP", "/16Bit/SM.HLP", "/8Bit/SM.HLP"}) {
                             std::string p = game_dir + rel;
                             if (file_exists(p)) {
-                                std::string cmd =
-                                    "xdg-open '" + p + "' 2>/dev/null &";
-                                if (std::system(cmd.c_str()) == 0) {
-                                    opened = true;
+                                std::string url = "file://" + p;
+#ifdef SDL_OpenURL
+                                opened = SDL_OpenURL(url.c_str()) == 0;
+#else
+                                std::string cmd = "xdg-open '" + p + "' &";
+                                opened = std::system(cmd.c_str()) == 0;
+#endif
+                                if (opened) {
                                     log("help: launched " + p);
                                     break;
                                 }
@@ -3057,10 +3078,7 @@ int main(int argc, char** argv) {
     host.menu_choice = menu_choice;
     host.autoplay_delay_ms = delay_ms;
     host.shot_dir = shot_dir.empty() ? (host.headless ? "shots" : "") : shot_dir;
-    if (!host.shot_dir.empty()) {
-        std::string cmd = "mkdir -p '" + host.shot_dir + "'";
-        if (system(cmd.c_str()) != 0) { /* ignore */ }
-    }
+    if (!host.shot_dir.empty()) mkpath(host.shot_dir);   // syscalls, no shell
 
     std::string font_path;
     if (!find_font(font_arg, font_path)) {

@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <deque>
+#include <unordered_map>
 
 namespace fgos {
 
@@ -50,7 +52,9 @@ public:
 
     // Wrap u32 text into lines that fit max_width (kinsoku: never start a line
     // with closing punctuation). Existing '\n' force a break.
-    std::vector<std::u32string> wrap(const std::u32string& text, int max_width) const;
+    // Non-const: wrapping may lazily bake glyphs (char_advance), like every
+    // other glyph consumer — the old const + const_cast pair was a lie.
+    std::vector<std::u32string> wrap(const std::u32string& text, int max_width);
 
 private:
     float px_ = 24;
@@ -59,8 +63,13 @@ private:
     int snap_thr_ = 0;                 // 0 = mode default (BOLD 160 / CRISP 120)
     std::vector<uint8_t> atlas_;
     int atlas_w_ = 0, atlas_h_ = 0;
-    std::vector<Glyph> glyphs_;      // parallel to cache keys
-    std::vector<char32_t> keys_;
+    // deque: Glyph pointers handed out stay valid as new glyphs are baked
+    // (std::vector reallocates — a latent dangling-pointer hazard when a
+    // caller holds a const Glyph* across another glyph() call).
+    // key_index_: O(1) lookup — the old linear keys_ scan went over every
+    // baked glyph per character, per frame.
+    std::deque<Glyph> glyphs_;
+    std::unordered_map<char32_t, size_t> key_index_;
     int next_x_ = 0, next_y_ = 0;    // atlas cursor
     void* stb_ = nullptr;            // stbtt_fontinfo (opaque to header users)
     void* stb_kern_ = nullptr;

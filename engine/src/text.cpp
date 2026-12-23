@@ -57,8 +57,8 @@ bool Font::load(const std::string& ttf_path, float px, int line_h,
 }
 
 const Font::Glyph* Font::glyph(char32_t cp) {
-    for (size_t i = 0; i < keys_.size(); i++)
-        if (keys_[i] == cp) return &glyphs_[i];
+    auto it = key_index_.find(cp);
+    if (it != key_index_.end()) return &glyphs_[it->second];
     stbtt_fontinfo* fi = (stbtt_fontinfo*)stb_;
     if (!fi) return nullptr;
     int g = stbtt_FindGlyphIndex(fi, (int)cp);
@@ -143,7 +143,7 @@ const Font::Glyph* Font::glyph(char32_t cp) {
     } else {
         gl.ax = gl.ay = 0;
     }
-    keys_.push_back(cp);
+    key_index_[cp] = glyphs_.size();
     glyphs_.push_back(gl);
     return &glyphs_.back();
 }
@@ -153,14 +153,14 @@ int Font::char_advance(char32_t cp) {
     return g ? g->advance : (int)px_;
 }
 
-std::vector<std::u32string> Font::wrap(const std::u32string& text, int max_width) const {
+std::vector<std::u32string> Font::wrap(const std::u32string& text, int max_width) {
     std::vector<std::u32string> out;
     std::u32string cur;
     int cur_w = 0;
     size_t last_space = std::u32string::npos;  // word-wrap point in cur
     auto width_of = [&](const std::u32string& s) {
         int w = 0;
-        for (char32_t ch : s) w += const_cast<Font*>(this)->char_advance(ch);
+        for (char32_t ch : s) w += char_advance(ch);
         return w;
     };
     auto push_line = [&]() {
@@ -172,7 +172,7 @@ std::vector<std::u32string> Font::wrap(const std::u32string& text, int max_width
     for (size_t i = 0; i < text.size(); i++) {
         char32_t c = text[i];
         if (c == U'\n') { push_line(); continue; }
-        int adv = const_cast<Font*>(this)->char_advance(c);
+        int adv = char_advance(c);
         if (cur_w + adv > max_width && !cur.empty()) {
             // kinsoku: pull one closing punctuation onto the finished line
             if (is_kinsoku_close(c) && i + 1 < text.size()) {
