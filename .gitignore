@@ -2,6 +2,7 @@
 build/
 engine/fgos
 engine/src/*.o
+__pycache__/
 
 # game data - never commit
 *.SAV

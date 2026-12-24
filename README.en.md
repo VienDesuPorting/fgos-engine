@@ -102,7 +102,9 @@ documented in
 - **Cross†Channel**: original CP932 and the Russian CP1251 patch.
 
 Ready-made translations are not distributed: the engine picks them up when
-the files are placed in the game directory. The script extraction and
+the files are placed in the game directory. The tools are part of the
+repository — the inventory and the full cycle are in
+[tools/README.md](tools/README.en.md); the script extraction and
 rebuild toolchain is described in the
 [technical documentation](docs/TECHNICAL.en.md#translating-psf-scripts-fgos).
 

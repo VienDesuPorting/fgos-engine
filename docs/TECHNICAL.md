@@ -82,12 +82,12 @@ voice.pd / bgm.pd     — тот же контейнер (ожидаем)
 ## Перевод PSF-сценариев (FGOS)
 
 Переводчик извлекает тексты игры в парные файлы и собирает их обратно
-без потери директив и меток:
+без потери директив и меток (инструмент — `tools/psf_translate.py`):
 
 ```bash
-python3 tools/psf_translate.py extract script/ ru/     # 298 txt (по одному на psf)
-python3 tools/psf_translate.py rebuild ru/ out/ --enc utf8   # обратно в psf
-python3 tools/psf_translate.py check ru/               # валидация переводов
+python3 tools/psf_translate.py extract script/ ru/          # 298 txt (по одному на psf)
+python3 tools/psf_translate.py rebuild script/ ru/ out/ --enc utf8   # обратно в psf
+python3 tools/psf_translate.py check script/ ru/            # валидация переводов
 ```
 
 - 17273 текстовых блока, директивы и метки не трогаются, guard-строки
@@ -98,8 +98,9 @@ python3 tools/psf_translate.py check ru/               # валидация пе
 - rebuild выпишет **полный** каталог: упомянутые файлы пересобираются,
   текстовые роутеры копируются байт-в-байт — out_dir готов как drop-in
   `gamedir/script`;
-- автозаполнение пустых переводов через LLM API с валидацией блоков
-  (формат, отступ U+3000, `&姓&`/`&名&`), батчами с резюмом.
+- весь тулчейн — только стандартная библиотека Python, работает офлайн;
+  полный цикл (диск → текст → сборка → проверки) и состав всех утилит —
+  [tools/README.md](../tools/README.md).
 
 ## Портабельность (задел под Android)
 

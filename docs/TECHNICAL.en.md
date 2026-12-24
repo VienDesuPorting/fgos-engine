@@ -87,12 +87,13 @@ exe).
 ## Translating PSF scripts (FGOS)
 
 The translator extracts the game's text into paired files and rebuilds
-them without losing directives or labels:
+them without losing directives or labels (the tool is
+`tools/psf_translate.py`):
 
 ```bash
-python3 tools/psf_translate.py extract script/ ru/     # 298 txt (one per psf)
-python3 tools/psf_translate.py rebuild ru/ out/ --enc utf8   # back into psf
-python3 tools/psf_translate.py check ru/               # translation validation
+python3 tools/psf_translate.py extract script/ ru/          # 298 txt (one per psf)
+python3 tools/psf_translate.py rebuild script/ ru/ out/ --enc utf8   # back into psf
+python3 tools/psf_translate.py check script/ ru/          # translation validation
 ```
 
 - 17273 text blocks; directives and labels are never touched;
@@ -103,9 +104,9 @@ python3 tools/psf_translate.py check ru/               # translation validation
 - rebuild emits the **full** catalog: mentioned files are repacked,
   text routers are copied byte-for-byte — out_dir is ready as a drop-in
   `gamedir/script`;
-- empty translations can be auto-filled via an LLM API with per-block
-  validation (format, U+3000 indent, `&姓&`/`&名&`), in batches with
-  resume support.
+- the whole toolchain is Python stdlib only and works offline; the full
+  cycle (disc → text → build → checks) and the complete tool inventory
+  are in [tools/README.md](../tools/README.en.md).
 
 ## Portability (Android groundwork)
 
