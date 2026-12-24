@@ -1,41 +1,26 @@
-
 # build
-# game data — never commit
-# local extracted SDL dev package
-# runtime output
+build/
+engine/fgos
+engine/src/*.o
+
+# game data - never commit
 *.SAV
 *.avi
 *.bmp
 *.fgf
-*.png
 *.psf
 SadisticMedicine/
-__pycache__/
-build/
-debs/
-engine/fgos
-engine/src/*.o
 game/
 sdl2dev/
-shots/
-tools/winmm_proxy/*.o
-tools/winmm_proxy/build_nocrt.err
-tools/winmm_proxy/mci_harness.exe
-tools/winmm_proxy/test_router
-tools/winmm_proxy/winmm.dll
-tools/winmm_proxy/winmm_proxy.lib
+debs/
 
-# doc screenshots are repo content — negation must come AFTER *.png
+# runtime output
+shots/
+
+# doc screenshots are repo content - negation must come AFTER *.png
+*.png
 !docs/img/*.png
 
-# RU translation release: psf published per user request (private repo) —
-# negation must come AFTER *.psf
-!script_translated/*.psf
-
-# sandbox workspace dirs — never part of the repo
-/work
-/skills
-/scripts
-/download
-/upload
+# local secrets - never track
+.env
 apikey.txt
